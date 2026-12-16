@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python ${{ matrix.python }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.13", "3.14", "3.15"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.13"
+          enable-cache: false
+      - run: uv sync --locked --all-groups
+      - run: uv run --locked pytest -q
+      - name: Check code and build distributions
+        if: matrix.python == '3.13' && matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          uv run --locked prek run --all-files
+          uv build --no-sources
+      - name: Verify the installed wheel
+        if: matrix.python == '3.13' && matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          uv export --locked --no-dev --no-emit-project > "$RUNNER_TEMP/runtime.txt"
+          cd "$RUNNER_TEMP"
+          uv venv
+          uv pip install --require-hashes -r runtime.txt
+          uv pip install --no-deps "$GITHUB_WORKSPACE"/dist/*.whl
+          .venv/bin/cast2gif --version
+          printf '%s\n' '{"version":2,"width":8,"height":2}' '[0,"o","hello"]' |
+            .venv/bin/cast2gif --screenshot -o smoke.png -
+          .venv/bin/python -c 'from PIL import Image; Image.open("smoke.png").verify()'
