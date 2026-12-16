@@ -14,6 +14,7 @@ class FontCollection:
     def __init__(self, *fonts: str | Path | FreeTypeFont, size: int) -> None:
         self.size = size
         self._fonts: list[FreeTypeFont] = []
+        self._scaled: list[FreeTypeFont] = []
         self._coverage: list[frozenset[int]] = []
         for font in fonts:
             self.add(font)
@@ -30,7 +31,9 @@ class FontCollection:
     def with_size(self, size: int) -> "FontCollection":
         """Return the same font selection at the requested size."""
         resized = FontCollection(size=size)
-        resized._fonts = [font.font_variant(size=size) for font in self._fonts]
+        if not self._scaled or self._scaled[0].size != size:
+            self._scaled = [font.font_variant(size=size) for font in self._fonts]
+        resized._fonts = self._scaled.copy()
         resized._coverage = self._coverage.copy()
         return resized
 
@@ -53,6 +56,7 @@ class FontCollection:
         with TTFont(source, fontNumber=loaded.index) as face:
             self._coverage.append(frozenset(face.getBestCmap() or {}))
         self._fonts.append(loaded)
+        self._scaled.clear()
 
     def get_font(self, for_text: str) -> FreeTypeFont:
         """Return the first font covering all characters or the primary font."""

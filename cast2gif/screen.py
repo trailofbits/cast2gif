@@ -78,6 +78,52 @@ class ScreenPortion(IntEnum):
     ENTIRE_SCREEN = 2
 
 
+_MAX_RASTER_PIXELS = 64_000_000
+
+
+@dataclass(slots=True)
+class _Layout:
+    font: FontCollection
+    cell: tuple[int, int]
+    raster: tuple[int, int]
+    output: tuple[int, int]
+
+
+def _layout(
+    width: int,
+    height: int,
+    font: FreeTypeFont | FontCollection,
+    antialias: bool = True,
+    baseline_skip: int | None = None,
+) -> _Layout:
+    if width <= 0 or height <= 0 or font.size <= 0:
+        raise ValueError("Terminal dimensions and font size must be positive.")
+    if not isinstance(font, FontCollection):
+        font = FontCollection(font, size=round(font.size))
+    cell_width = max(1, round(font.get_font("X").getlength("X")))
+    cell_height = font.size + (font.size // 4 if baseline_skip is None else baseline_skip)
+    if cell_height <= 0:
+        raise ValueError("Line height must be positive.")
+    output = ((width + 2) * cell_width, (height + 2) * cell_height)
+    pixels = output[0] * output[1]
+    if pixels > _MAX_RASTER_PIXELS:
+        raise ValueError(
+            f"Image exceeds {_MAX_RASTER_PIXELS:,} pixels. Reduce dimensions or font size."
+        )
+    scale = 4 if antialias and pixels * 16 <= _MAX_RASTER_PIXELS else 1
+    return _Layout(
+        font.with_size(font.size * scale) if scale > 1 else font,
+        (cell_width * scale, cell_height * scale),
+        (output[0] * scale, output[1] * scale),
+        output,
+    )
+
+
+def rendered_size(width: int, height: int, font: FreeTypeFont | FontCollection) -> tuple[int, int]:
+    """Return the padded image dimensions in pixels for a grid at default line spacing."""
+    return _layout(width, height, font, antialias=False).output
+
+
 class Screen:
     def __init__(self, width: int, height: int, scrollback: int | None = 0) -> None:
         if width <= 0 or height <= 0:
@@ -279,22 +325,15 @@ class Screen:
         baseline_skip: int | None = None,
     ) -> Image.Image:
         """Draw the terminal and optional scrollback with one cell of padding."""
-        if not isinstance(font, FontCollection):
-            font = FontCollection(font, size=round(font.size))
-        scale = 4 if antialias else 1
-        if antialias:
-            font = font.with_size(font.size * scale)
-        width = max(1, round(font.get_font("X").getlength("X")))
-        height = font.size + (font.size // 4 if baseline_skip is None else baseline_skip * scale)
         history = self.scroll_buffer if include_scrollback else []
         columns = max(self.width, max(map(len, history), default=0))
-        size = ((columns + 2) * width, (self.height + len(history) + 2) * height)
-        fill = self.foreground if self.bell else self.background
-        image = Image.new("RGB", size, to_rgb(fill))
+        layout = _layout(columns, self.height + len(history), font, antialias, baseline_skip)
+        fill = self.foreground if self.bell else CGAColor.BLACK
+        image = Image.new("RGB", layout.raster, to_rgb(fill))
         rows = itertools.chain(history, self.screen)
-        self._draw_rows(ImageDraw.Draw(image), rows, font, (width, height), len(history))
-        if antialias:
-            image = image.resize((size[0] // scale, size[1] // scale), Image.Resampling.LANCZOS)
+        self._draw_rows(ImageDraw.Draw(image), rows, layout.font, layout.cell, len(history))
+        if layout.raster != layout.output:
+            image = image.resize(layout.output, Image.Resampling.LANCZOS)
         return image
 
     def _draw_rows(
@@ -320,4 +359,7 @@ class Screen:
                 if self.bell ^ bool(cell.attr & CGAAttribute.INVERSE) ^ cursor:
                     fg, bg = bg, fg
                 draw.rectangle(box, fill=to_rgb(bg))
-                draw.text((left, top), cell.value, fill=to_rgb(fg), font=font.get_font(cell.value))
+                if cell.value != " ":
+                    draw.text(
+                        (left, top), cell.value, fill=to_rgb(fg), font=font.get_font(cell.value)
+                    )
