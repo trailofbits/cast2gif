@@ -204,7 +204,7 @@ class TerminalRecording:
             next_offset = self._advance(term, offset, (frame + 1) / fps)
             if next_offset == offset:
                 idle_frames += 1
-                if idle_frames >= max_idle_frames:
+                if images and idle_frames >= max_idle_frames:
                     continue
             else:
                 idle_frames = 0
