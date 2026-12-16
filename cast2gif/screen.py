@@ -80,6 +80,10 @@ class ScreenPortion(IntEnum):
 
 class Screen:
     def __init__(self, width: int, height: int, scrollback: int | None = 0) -> None:
+        if width <= 0 or height <= 0:
+            raise ValueError("Terminal width and height must be positive.")
+        self._pending_wrap = False
+        self.auto_wrap = True
         self.col: int = 0
         self.row: int = 0
         self.width: int = width
@@ -95,37 +99,38 @@ class Screen:
         self.tab_width: int = 8
         self.clear(2)
 
+    def _blank_row(self) -> list[ScreenCell | None]:
+        if self.background == CGAColor.BLACK:
+            return [None] * self.width
+        return [
+            ScreenCell(" ", self.foreground, self.background, CGAAttribute.PLAIN)
+            for _ in range(self.width)
+        ]
+
     def clear(
         self, screen_portion: int | ScreenPortion = ScreenPortion.CURSOR_TO_END_OF_SCREEN
     ) -> None:
-        """Clear the screen before, after, or on both sides of the cursor."""
-        if screen_portion == 1:
-            self.screen[self.row] = [None] * (self.width - self.col + 1) + self.screen[self.row][
-                self.col + 1 :
-            ]
-            self.screen = [[None] * self.width for _ in range(self.row)] + self.screen[self.row :]
-        elif screen_portion == 2:
-            self.screen = [[None] * self.width for _ in range(self.height)]
-        else:
-            self.screen[self.row] = self.screen[self.row][: self.col] + [None] * (
-                self.width - self.col
-            )
-            self.screen = self.screen[: self.row + 1] + [
-                [None] * self.width for i in range(self.height - self.row - 1)
-            ]
+        """Clear the specified part of the screen without moving the cursor."""
+        self._pending_wrap = False
+        if screen_portion == 3:
+            self.scroll_buffer.clear()
+            return
+        if screen_portion == 2:
+            self.screen = [self._blank_row() for _ in range(self.height)]
+        elif screen_portion in (0, 1):
+            self.erase_line(screen_portion)
+            rows = range(self.row) if screen_portion == 1 else range(self.row + 1, self.height)
+            for y in rows:
+                self.screen[y] = self._blank_row()
 
     def erase_line(self, line_portion: int = 0) -> None:
         """Clear the current line before, after, or on both sides of the cursor."""
-        if line_portion == 1:
-            self.screen[self.row] = [None] * (self.width - self.col + 1) + self.screen[self.row][
-                self.col + 1 :
-            ]
-        elif line_portion == 2:
-            self.screen[self.row] = [None] * self.width
-        else:
-            self.screen[self.row] = self.screen[self.row][: self.col] + [None] * (
-                self.width - self.col
-            )
+        if line_portion not in (0, 1, 2):
+            return
+        self._pending_wrap = False
+        start = self.col if line_portion == 0 else 0
+        end = self.col + 1 if line_portion == 1 else self.width
+        self.screen[self.row][start:end] = self._blank_row()[start:end]
 
     def write(
         self,
@@ -134,32 +139,38 @@ class Screen:
         background: CGAColor | None = None,
         attr: CGAAttribute | None = None,
     ) -> None:
-        """Write a single character or update the cursor for a control character."""
-        if char is None:
+        """Write a character, delaying line wrap until the next printable character."""
+        if char is None or char == "":
             return
-        if char == "\n":
-            self.col = 0
-            self.row += 1
+        if char < " " or "\x7f" <= char <= "\x9f":
+            self._control(char)
+            return
+        if self._pending_wrap:
+            self._newline()
+        self._put(char, foreground, background, attr)
+        if self.col == self.width - 1:
+            self._pending_wrap = self.auto_wrap
+        else:
+            self.col += 1
+
+    def _control(self, char: str) -> None:
+        if char in "\n\v\f":
+            self._newline()
         elif char == "\r":
-            self.col = 0
+            self.move_to(col=0)
         elif char == "\t":
-            self.col = (self.col // self.tab_width + 1) * self.tab_width
-        elif char in ("\b", "\x7f"):
-            self._delete(char)
+            self.move_to(col=(self.col // self.tab_width + 1) * self.tab_width)
+        elif char == "\b":
+            self.move_left()
         elif char == "\x07":
             self.bell = True
-        else:
-            self._put(char, foreground, background, attr)
-            self.col += 1
-        self._scroll()
 
-    def _delete(self, char: str) -> None:
-        if char == "\b":
-            if self.col == 0:
-                return
-            self.col -= 1
-        row = self.screen[self.row]
-        self.screen[self.row] = row[: self.col] + row[self.col + 1 :] + [None]
+    def _newline(self) -> None:
+        self.move_to(col=0)
+        if self.row < self.height - 1:
+            self.row += 1
+        else:
+            self.scroll_up()
 
     def _put(
         self,
@@ -168,46 +179,47 @@ class Screen:
         background: CGAColor | None,
         attr: CGAAttribute | None,
     ) -> None:
-        if 0 <= self.row < self.height and 0 <= self.col < self.width:
-            self.screen[self.row][self.col] = ScreenCell(
-                char,
-                self.foreground if foreground is None else foreground,
-                self.background if background is None else background,
-                self.attr if attr is None else attr,
-            )
+        self.screen[self.row][self.col] = ScreenCell(
+            char,
+            self.foreground if foreground is None else foreground,
+            self.background if background is None else background,
+            self.attr if attr is None else attr,
+        )
 
-    def _scroll(self) -> None:
-        if self.col >= self.width:
-            self.col = 0
-            self.row += 1
-        if self.row >= self.height:
-            extra_rows = self.row - self.height + 1
-            if extra_rows > 0 and (self.scrollback is None or self.scrollback > 0):
-                self.scroll_buffer += self.screen[:extra_rows]
-                if self.scrollback is not None:
-                    self.scroll_buffer = self.scroll_buffer[-self.scrollback :]
-            self.screen = self.screen[extra_rows:] + [
-                [None] * self.width for _ in range(extra_rows)
-            ]
-            self.row = self.height - 1
+    def _remember(self, rows: list[list[ScreenCell | None]]) -> None:
+        if self.scrollback == 0:
+            return
+        self.scroll_buffer.extend(rows)
+        if self.scrollback is not None:
+            del self.scroll_buffer[: -self.scrollback]
+
+    def scroll_up(self, count: int = 1) -> None:
+        """Scroll visible text up, respecting the scrollback limit."""
+        if not self.screen:
+            return
+        count = min(count, self.height)
+        self._remember(self.screen[:count])
+        self.screen = self.screen[count:] + [self._blank_row() for _ in range(count)]
 
     def move_up(self, rows: int = 1) -> None:
-        self.row = constrain(self.row - rows, 0, self.height)
+        self.move_to(row=self.row - rows)
 
     def move_down(self, rows: int = 1) -> None:
-        self.row = constrain(self.row + rows, 0, self.height)
+        self.move_to(row=self.row + rows)
 
     def move_left(self, cols: int = 1) -> None:
-        self.col = constrain(self.col - cols, 0, self.width)
+        self.move_to(col=self.col - cols)
 
     def move_right(self, cols: int = 1) -> None:
-        self.col = constrain(self.col + cols, 0, self.width)
+        self.move_to(col=self.col + cols)
 
     def move_to(self, col: int | None = None, row: int | None = None) -> None:
+        """Move the cursor within the active grid and cancel any delayed wrap."""
+        self._pending_wrap = False
         if col is not None:
-            self.col = col
+            self.col = constrain(col, 0, self.width)
         if row is not None:
-            self.row = row
+            self.row = constrain(row, 0, self.height)
 
     def render(
         self,

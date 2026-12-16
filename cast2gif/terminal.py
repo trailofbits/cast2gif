@@ -75,7 +75,7 @@ class ANSITerminal(Screen):
             raise NotImplementedError(f"Unsupported escape ESC \\x{ord(char):02x}")
 
     def _write_escbkt(self, char: str) -> None:
-        if char in "ABeCaDdEFGH`":
+        if char in "ABeCaDdEFGHf`":
             self._move_cursor(char)
         elif char in "JKsu":
             self._screen_command(char)
@@ -90,7 +90,7 @@ class ANSITerminal(Screen):
         self._state = self.TerminalState.OUTSIDE
 
     def _move_cursor(self, char: str) -> None:
-        amount = to_int(self._esc, 1)
+        amount = max(1, to_int(self._esc, 1))
         if char in "AF":
             self.move_up(amount)
         elif char in "BeE":
@@ -113,8 +113,6 @@ class ANSITerminal(Screen):
         mode = to_int(self._esc, 0)
         if char == "J":
             self.clear(mode)
-            if mode == 2:
-                self.move_to(0, 0)
         elif char == "K":
             self.erase_line(mode)
         elif char == "s":
@@ -198,8 +196,3 @@ class InfiniteWidthTerminal(ANSITerminal):
         attr: CGAAttribute | None,
     ) -> None:
         pass
-
-    @override
-    def _delete(self, char: str) -> None:
-        if char == "\b":
-            self.move_left()
