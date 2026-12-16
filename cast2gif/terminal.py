@@ -1,4 +1,6 @@
 import sys
+from collections.abc import Iterator
+from copy import copy
 from enum import IntEnum
 from typing import override
 
@@ -21,17 +23,53 @@ class ANSITerminal(Screen):
     """Parse ANSI output across consecutive terminal writes."""
 
     class TerminalState(IntEnum):
-        OUTSIDE = 0
+        TEXT = 0
         ESC = 1
-        ESCBKT = 2
-        OSC = 3
+        ESC_INTERMEDIATE = 2
+        CSI = 3
+        SKIP_CSI = 4
+        OSC = 5
+        STRING = 6
 
     def __init__(self, width: int, height: int, scrollback: int | None = 0) -> None:
         super().__init__(width, height, scrollback=scrollback)
-        self._state = self.TerminalState.OUTSIDE
+        self._base_fg = CGAColor.GRAY
+        self._state = self.TerminalState.TEXT
         self._esc = ""
+        self._primary: ANSITerminal | None = None
         self._stored_pos: tuple[int, int] | None = None
-        self._last_char = ""
+        self._string_escape = False
+
+    @override
+    def resize(self, width: int, height: int) -> None:
+        """Resize both the active and the saved primary screen in terminal cells."""
+        super().resize(width, height)
+        if self._primary is not None:
+            self._primary.resize(width, height)
+
+    def _alternate_screen(self, enable: bool) -> None:
+        if enable and self._primary is None:
+            self._primary = copy(self)
+            self.scrollback = 0
+            self.scroll_buffer = []
+            self._stored_pos = None
+            self._top, self._bottom = 0, self.height - 1
+            self.move_to(0, 0)
+            self.clear(2)
+        elif not enable and self._primary is not None:
+            saved, self._primary = self._primary, None
+            self.screen = saved.screen
+            self.scrollback, self.scroll_buffer = saved.scrollback, saved.scroll_buffer
+            self._stored_pos = saved._stored_pos
+            self._top, self._bottom = saved._top, saved._bottom
+            self._base_fg = saved._base_fg
+            self.foreground, self.background, self.attr = (
+                saved.foreground,
+                saved.background,
+                saved.attr,
+            )
+            self.move_to(saved.col, saved.row)
+            self._pending_wrap = saved._pending_wrap
 
     @override
     def write(
@@ -41,56 +79,109 @@ class ANSITerminal(Screen):
         background: CGAColor | None = None,
         attr: CGAAttribute | None = None,
     ) -> None:
-        """Consume a fragment of terminal output, retaining partial escape sequences."""
+        """Consume a fragment of output, retaining incomplete control sequences."""
         if char is None:
             return
         for c in char:
-            if c in "\x13\x14\x15":
-                continue
-            if self._state != self.TerminalState.OUTSIDE:
-                self._escape_character(c)
+            if c in "\x18\x1a":
+                self._state = self.TerminalState.TEXT
+            elif self._state in (self.TerminalState.OSC, self.TerminalState.STRING):
+                self._discard_string(c)
             elif c == "\x1b":
                 self._state = self.TerminalState.ESC
-            else:
+            elif "\x80" <= c <= "\x9f":
+                self._write_esc(chr(ord(c) - 64))
+            elif self._state == self.TerminalState.TEXT:
                 super().write(c, foreground, background, attr)
-            self._last_char = c
+            else:
+                self._escape_character(c)
+
+    def _discard_string(self, char: str) -> None:
+        terminated = char == "\x9c" or (char == "\\" and self._string_escape)
+        if terminated or (char == "\x07" and self._state == self.TerminalState.OSC):
+            self._state = self.TerminalState.TEXT
+        self._string_escape = char == "\x1b"
 
     def _escape_character(self, char: str) -> None:
-        if self._state == self.TerminalState.ESC:
+        if char < " " or char == "\x7f":
+            super().write(char)
+        elif self._state in (self.TerminalState.CSI, self.TerminalState.SKIP_CSI):
+            self._csi(char)
+        elif " " <= char <= "/":
+            self._state = self.TerminalState.ESC_INTERMEDIATE
+        elif self._state == self.TerminalState.ESC:
             self._write_esc(char)
-        elif self._state == self.TerminalState.ESCBKT:
-            self._write_escbkt(char)
-        elif char == "\x07" or (char == "\\" and self._last_char == "\x1b"):
-            self._state = self.TerminalState.OUTSIDE
+        else:
+            self._state = self.TerminalState.TEXT
 
     def _write_esc(self, char: str) -> None:
-        if char == "]":
-            self._state = self.TerminalState.OSC
-        elif char == "[":
-            self._state = self.TerminalState.ESCBKT
+        self._state = self.TerminalState.TEXT
+        if char == "[":
+            self._state = self.TerminalState.CSI
             self._esc = ""
-        elif char in "\030\031":
-            self._state = self.TerminalState.OUTSIDE
+        elif char in "]PX^_":
+            self._string_escape = False
+            self._state = self.TerminalState.OSC if char == "]" else self.TerminalState.STRING
         else:
-            raise NotImplementedError(f"Unsupported escape ESC \\x{ord(char):02x}")
+            self._esc_command(char)
 
-    def _write_escbkt(self, char: str) -> None:
-        if char in "ABeCaDdEFGH`":
+    def _esc_command(self, char: str) -> None:
+        if char == "c":
+            self._alternate_screen(False)
+            self._stored_pos = None
+            self._reset_rendition()
+            self.hide_cursor = False
+            self.auto_wrap = True
+            self._top, self._bottom = 0, self.height - 1
+            self.move_to(0, 0)
+            self.clear(2)
+        elif char == "7":
+            self._screen_command("s")
+        elif char == "8":
+            self._screen_command("u")
+        elif char in "DE":
+            self.index()
+            if char == "E":
+                self.move_to(col=0)
+        elif char == "M":
+            self.reverse_index()
+
+    def _csi(self, char: str) -> None:
+        if "@" <= char <= "~":
+            if self._state == self.TerminalState.CSI:
+                self._dispatch_csi(char)
+            self._state = self.TerminalState.TEXT
+        elif len(self._esc) < 256 and char in "0123456789;?:":
+            self._esc += char
+        else:
+            self._state = self.TerminalState.SKIP_CSI
+
+    def _dispatch_csi(self, char: str) -> None:
+        if self._esc.startswith("?"):
+            if char in "hl":
+                self._private_modes(char == "h")
+        elif char in "ABeCaDdEFGHf`":
             self._move_cursor(char)
-        elif char in "JKsu":
+        elif char in "JKsuST":
             self._screen_command(char)
         elif char == "m":
             self._write_esc_m()
-        elif char in "STfinhl":
-            if char not in "hl" or self._esc != "?2004":
-                raise NotImplementedError(f"Unsupported escape ESC[{self._esc}{char}")
-        else:
-            self._esc += char
-            return
-        self._state = self.TerminalState.OUTSIDE
+        elif char == "r":
+            first, _, last = self._esc.partition(";")
+            self.set_margins(to_int(first, 1) - 1, to_int(last, self.height) - 1)
+
+    def _private_modes(self, enable: bool) -> None:
+        for mode in self._esc[1:].split(";"):
+            if mode == "25":
+                self.hide_cursor = not enable
+            elif mode in ("47", "1047", "1049"):
+                self._alternate_screen(enable)
+            elif mode == "7":
+                self.auto_wrap = enable
+                self._pending_wrap = False
 
     def _move_cursor(self, char: str) -> None:
-        amount = to_int(self._esc, 1)
+        amount = max(1, to_int(self._esc, 1))
         if char in "AF":
             self.move_up(amount)
         elif char in "BeE":
@@ -113,50 +204,65 @@ class ANSITerminal(Screen):
         mode = to_int(self._esc, 0)
         if char == "J":
             self.clear(mode)
-            if mode == 2:
-                self.move_to(0, 0)
         elif char == "K":
             self.erase_line(mode)
+        elif char == "S":
+            self.scroll_up(max(1, mode))
+        elif char == "T":
+            self.scroll_down(max(1, mode))
         elif char == "s":
             self._stored_pos = (self.col, self.row)
         elif char == "u" and self._stored_pos is not None:
             self.move_to(*self._stored_pos)
 
+    def _reset_rendition(self) -> None:
+        self._base_fg = self.foreground = CGAColor.GRAY
+        self.background = CGAColor.BLACK
+        self.attr = CGAAttribute.PLAIN
+
     def _write_esc_m(self) -> None:
-        for field in self._esc.split(";"):
-            code = to_int(field, 0)
-            if code == 0:
-                self.foreground = CGAColor.GRAY
-                self.background = CGAColor.BLACK
-                self.attr = CGAAttribute.PLAIN
+        fields = iter(self._esc.split(";"))
+        for field in fields:
+            code = to_int(field, -1) if field else 0
+            if code in (38, 48, 58):
+                self._extended_color(code, fields)
+            elif code == 0:
+                self._reset_rendition()
             elif code == 7:
                 self.attr |= CGAAttribute.INVERSE
             elif code == 27:
                 self.attr &= ~CGAAttribute.INVERSE
-            elif code < 30:
-                self._set_intensity(code)
+            elif code == 1:
+                self.attr |= CGAAttribute.INTENSE
+            elif code in (2, 21, 22):
+                self.attr &= ~CGAAttribute.INTENSE
             else:
                 self._set_color(code)
+        bright = self.attr & CGAAttribute.INTENSE
+        self.foreground = CGAColor(self._base_fg | bright)
 
-    def _set_intensity(self, code: int) -> None:
-        if code == 1:
-            self.foreground = CGAColor(self.foreground | CGAAttribute.INTENSE)
-        elif code in (2, 21, 22):
-            self.foreground = CGAColor(self.foreground & 7)
-        elif code == 5:
-            self.background = CGAColor(self.background | CGAAttribute.INTENSE)
-        elif code == 25:
-            self.background = CGAColor(self.background & 7)
+    def _extended_color(self, code: int, fields: Iterator[str]) -> None:
+        mode = next(fields, "")
+        if mode == "2":
+            for _ in range(3):
+                next(fields, None)
+        elif mode == "5":
+            index = to_int(next(fields, ""), -1)
+            if code != 58 and 0 <= index < 16:
+                base = 30 if code == 38 else 40
+                self._set_color(base + index % 8 + (60 if index >= 8 else 0))
 
     def _set_color(self, code: int) -> None:
-        if code in range(30, 38):
-            bright = self.foreground & CGAAttribute.INTENSE
-            self.foreground = CGAColor(bright | ansi_to_cga(code - 30))
+        if code == 39:
+            self._base_fg = CGAColor.GRAY
+        elif code == 49:
+            self.background = CGAColor.BLACK
+        elif code in range(30, 38):
+            self._base_fg = ansi_to_cga(code - 30)
         elif code in range(40, 48):
-            bright = self.background & CGAAttribute.INTENSE
-            self.background = CGAColor(bright | ansi_to_cga(code - 40))
+            self.background = ansi_to_cga(code - 40)
         elif code in range(90, 98):
-            self.foreground = CGAColor(ansi_to_cga(code - 90) | CGAAttribute.INTENSE)
+            self._base_fg = CGAColor(ansi_to_cga(code - 90) | CGAAttribute.INTENSE)
         elif code in range(100, 108):
             self.background = CGAColor(ansi_to_cga(code - 100) | CGAAttribute.INTENSE)
 
@@ -167,6 +273,11 @@ class InfiniteWidthTerminal(ANSITerminal):
     def __init__(self) -> None:
         self.maximum_width = 0
         super().__init__(width=sys.maxsize, height=sys.maxsize)
+
+    @override
+    def resize(self, width: int, height: int) -> None:
+        """Measure output columns independently of recorded dimensions."""
+        pass
 
     @property
     @override
@@ -198,8 +309,3 @@ class InfiniteWidthTerminal(ANSITerminal):
         attr: CGAAttribute | None,
     ) -> None:
         pass
-
-    @override
-    def _delete(self, char: str) -> None:
-        if char == "\b":
-            self.move_left()
