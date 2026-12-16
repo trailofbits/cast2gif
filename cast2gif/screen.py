@@ -79,6 +79,14 @@ class ScreenPortion(IntEnum):
 
 
 _MAX_RASTER_PIXELS = 64_000_000
+_MAX_GRID_CELLS = 2_000_000
+
+
+def _check_grid(width: int, height: int) -> None:
+    if width <= 0 or height <= 0:
+        raise ValueError("Terminal width and height must be positive.")
+    if width * height > _MAX_GRID_CELLS:
+        raise ValueError(f"Terminal grid exceeds {_MAX_GRID_CELLS:,} cells. Reduce dimensions.")
 
 
 @dataclass(slots=True)
@@ -149,8 +157,7 @@ class Screen:
 
     def resize(self, width: int, height: int) -> None:
         """Resize without reflow, retaining the cursor and previously scrolled lines."""
-        if width <= 0 or height <= 0:
-            raise ValueError("Terminal width and height must be positive.")
+        _check_grid(width, height)
         if (width, height) == (self.width, self.height):
             return
         remove = max(0, self.row - height + 1)
@@ -181,6 +188,7 @@ class Screen:
             self.scroll_buffer.clear()
             return
         if screen_portion == 2:
+            _check_grid(self.width, self.height)
             self.screen = [self._blank_row() for _ in range(self.height)]
         elif screen_portion in (0, 1):
             self.erase_line(screen_portion)
@@ -271,8 +279,10 @@ class Screen:
         )
 
     def _remember(self, rows: list[list[ScreenCell | None]]) -> None:
-        if self.scrollback == 0:
+        if self.scrollback == 0 or not rows:
             return
+        if self.scrollback is None:
+            _check_grid(self.width, len(self.scroll_buffer) + len(rows))
         self.scroll_buffer.extend(rows)
         if self.scrollback is not None:
             del self.scroll_buffer[: -self.scrollback]

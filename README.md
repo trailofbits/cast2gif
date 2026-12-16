@@ -18,15 +18,29 @@ To work from a checkout, run `uv sync --locked --all-groups` and use
 
 ## Usage
 
-Convert an asciicast v2 file or pipe a recording through stdin.
+Convert an [asciicast v2](https://docs.asciinema.org/manual/asciicast/v2/) or
+[asciicast v3](https://docs.asciinema.org/manual/asciicast/v3/) file, or pipe a recording
+through stdin.
 
 ```sh
 cast2gif demo.cast
+cast2gif --screenshot demo.cast
 cast2gif - < demo.cast > demo.gif
 ```
 
-The first command creates `demo.cast.gif`. Use `-o` to choose a destination,
-`--force` to overwrite an existing file, or `--screenshot` to capture a still image.
+The first two commands create `demo.cast.gif` and `demo.cast.png`. A screenshot includes
+scrollback. Piped input defaults to binary stdout. Use `-o` to choose a file or `-o -` for
+stdout. Use `--force` to replace an existing output file after conversion succeeds.
+
+GIF playback uses the recording's timing and idle limit. Use `--idle-time-limit 2` to
+shorten pauses to two seconds or `--idle-time-limit 0` to keep all pauses. Use `--fps` to
+group updates at a rate of 1 to 100 frames per second. GIF delays have 10 ms precision.
+
+Cast2Gif replays terminal resizes on a canvas large enough for the widest and tallest
+recorded sizes. Use `--width` or `--height` to fix each dimension independently. Use
+`--auto-size` to fit the output text, overriding `--width`. Reduce the dimensions or
+font size if output exceeds 64 million pixels or GIF dimensions exceed 65,535 pixels.
+Cast2Gif limits terminal grids to two million cells.
 
 To save a screenshot of a command, place all Cast2Gif options before `--exec`.
 Everything that follows it belongs to the command.

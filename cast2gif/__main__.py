@@ -1,10 +1,15 @@
 import argparse
+import math
 import os
 import shutil
 import sys
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
-from typing import BinaryIO
+from tempfile import mkstemp
+from typing import BinaryIO, cast
+
+from fontTools.ttLib import TTLibError
 
 from cast2gif import __version_name__
 from cast2gif.asciicast import AsciiCast
@@ -42,10 +47,17 @@ class StatusLogger:
         sys.stderr.flush()
 
 
+def _positive(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return number
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Convert terminal recordings to animated GIFs")
     parser.add_argument("-v", "--version", action="version", version=__version_name__)
-    parser.add_argument("ASCIICAST", nargs="?", help="asciicast v2 file or '-' for stdin")
+    parser.add_argument("ASCIICAST", nargs="?", help="asciicast v2 or v3 file or '-' for stdin")
     parser.add_argument(
         "--exec", "-c", nargs=argparse.REMAINDER, help="Run the following command and arguments"
     )
@@ -53,15 +65,23 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--ps1", help="Set the command prompt (default $PS1 or a green '$ ')")
     parser.add_argument("-o", "--output", help="Output path or '-' for stdout")
     parser.add_argument("--force", action="store_true", help="Overwrite an existing output file")
-    parser.add_argument("--screenshot", "-sc", action="store_true", help="Render a screenshot")
+    parser.add_argument("--screenshot", "-sc", action="store_true", help="Render a PNG screenshot")
     parser.add_argument("--font", action="append", help="Font path. Repeat to supply fallbacks")
-    parser.add_argument("-s", "--font-size", type=int, default=12, help="Font size (default 12)")
-    parser.add_argument("--fps", type=int, help="Frames per second (default automatic)")
-    parser.add_argument("--idle-time-limit", type=float, help="Maximum idle time in seconds")
+    parser.add_argument(
+        "-s", "--font-size", type=_positive, default=12, help="Font size (default 12)"
+    )
+    parser.add_argument(
+        "--fps", type=_positive, help="Group updates at 1–100 fps (default recording timing)"
+    )
+    parser.add_argument(
+        "--idle-time-limit",
+        type=float,
+        help="Override the recording idle limit in seconds (0 disables it)",
+    )
     parser.add_argument("--loop", type=int, default=0, help="Loop count (default 0 for infinite)")
     parser.add_argument("--quiet", action="store_true", help="Suppress progress and warnings")
-    parser.add_argument("--width", type=int, help="Set the number of columns")
-    parser.add_argument("--height", type=int, help="Set the number of rows")
+    parser.add_argument("--width", type=_positive, help="Set the number of columns")
+    parser.add_argument("--height", type=_positive, help="Set the number of rows")
     parser.add_argument(
         "--auto-size", action="store_true", help="Fit all lines, overriding --width"
     )
@@ -70,7 +90,13 @@ def _parser() -> argparse.ArgumentParser:
 
 def _font(args: argparse.Namespace) -> FontCollection:
     if args.font:
-        return FontCollection(*args.font, size=args.font_size)
+        fonts = FontCollection(size=args.font_size)
+        for path in args.font:
+            try:
+                fonts.add(path)
+            except (OSError, TTLibError) as exc:
+                raise ValueError(f"Cannot load font {path}: {exc}") from exc
+        return fonts
     directory = Path(__file__).parent / "fonts"
     return FontCollection(
         directory / "FiraCode" / "Fira Code Regular Nerd Font Complete Mono.otf",
@@ -83,7 +109,7 @@ def _font(args: argparse.Namespace) -> FontCollection:
 def _load(args: argparse.Namespace) -> TerminalRecording:
     size: TerminalSize
     if args.auto_size:
-        size = AutoTerminalSize()
+        size = AutoTerminalSize(height=args.height)
     else:
         size = InheritedTerminalSize(width=args.width, height=args.height)
     if args.exec:
@@ -95,39 +121,85 @@ def _load(args: argparse.Namespace) -> TerminalRecording:
             sys.stderr.write(f"Warning: command exited with status {recording.return_value}\n")
         return recording
     if args.ASCIICAST == "-":
-        return AsciiCast.load(sys.stdin, terminal_size=size)
-    return AsciiCast.load(Path(args.ASCIICAST).read_bytes(), terminal_size=size)
+        return AsciiCast.load(sys.stdin.buffer, terminal_size=size)
+    with open(args.ASCIICAST, "rb") as stream:
+        return AsciiCast.load(stream, terminal_size=size)
 
 
-def _render(args: argparse.Namespace, recording: TerminalRecording, output: BinaryIO) -> None:
-    font = _font(args)
+def _render(
+    args: argparse.Namespace, recording: TerminalRecording, output: BinaryIO, font: FontCollection
+) -> None:
     status = StatusLogger() if sys.stderr.isatty() and not args.quiet else None
 
     def progress(current: int, total: int) -> None:
         if status is not None:
             status.log_frame(current, total)
 
-    if args.screenshot:
-        recording.screenshot(output, font, progress)
-    else:
-        recording.render(
-            output,
-            font,
-            fps=args.fps,
-            idle_time_limit=args.idle_time_limit,
-            loop=args.loop,
-            frame_callback=progress,
-        )
-    if status is not None:
-        status.clear()
-        if not output.isatty():
-            sys.stderr.write(f"Saved recording to {output.name}\n")
+    try:
+        if args.screenshot:
+            recording.screenshot(output, font, progress)
+        else:
+            recording.render(
+                output,
+                font,
+                fps=args.fps,
+                idle_time_limit=args.idle_time_limit,
+                loop=args.loop,
+                frame_callback=progress,
+            )
+    finally:
+        if status is not None:
+            status.clear()
+
+
+def _validate_output(args: argparse.Namespace, path: Path) -> None:
+    if not os.path.lexists(path):
+        return
+    if not args.force:
+        raise ValueError(f"Output file {path} already exists. Use --force to overwrite it.")
+    if not path.is_file():
+        raise ValueError(f"Output {path} must be a regular file.")
+    if args.ASCIICAST not in (None, "-") and path.samefile(args.ASCIICAST):
+        raise ValueError(f"Output {path} is also the input. Choose another destination.")
+
+
+@contextmanager
+def _destination(args: argparse.Namespace) -> Generator[BinaryIO]:
+    if args.output == "-":
+        stream = cast(BinaryIO, sys.stdout.buffer)
+        yield stream
+        stream.flush()
+        return
+    path = Path(args.output)
+    _validate_output(args, path)
+    descriptor, name = mkstemp(dir=path.parent)
+    staged = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as temporary:
+            yield temporary
+        if args.force:
+            staged.replace(path)
+        else:
+            os.link(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _check_arguments(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    if args.fps is not None and args.fps > 100:
+        parser.error("--fps cannot exceed 100 for GIF output")
+    if not 0 <= args.loop <= 65535:
+        parser.error("--loop must be between 0 and 65535")
+    idle = args.idle_time_limit
+    if idle is not None and (not math.isfinite(idle) or idle < 0):
+        parser.error("--idle-time-limit must be a finite, nonnegative number")
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     """Convert a terminal recording using arguments including the program name."""
     parser = _parser()
     args = parser.parse_args((sys.argv if argv is None else argv)[1:])
+    _check_arguments(args, parser)
     if args.exec == []:
         parser.error("--exec requires a command")
     if args.ASCIICAST is not None and args.exec:
@@ -139,15 +211,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.output is None:
         suffix = ".png" if args.screenshot else ".gif"
         args.output = "-" if args.ASCIICAST == "-" else (args.ASCIICAST or "cast2gif") + suffix
-    recording = _load(args)
-    if args.output == "-":
-        _render(args, recording, sys.stdout.buffer)
-        return
     try:
-        with open(args.output, "wb" if args.force else "xb") as output:
-            _render(args, recording, output)
-    except FileExistsError:
-        parser.error(f"output file {args.output} already exists. Use --force to overwrite it")
+        with _destination(args) as output:
+            font = _font(args)
+            recording = _load(args)
+            _render(args, recording, output, font)
+    except (OSError, OverflowError, ValueError, TTLibError) as exc:
+        parser.exit(1, f"cast2gif: {exc}\n")
+    if args.output != "-" and sys.stderr.isatty() and not args.quiet:
+        sys.stderr.write(f"Saved recording to {args.output}\n")
 
 
 if __name__ == "__main__":
