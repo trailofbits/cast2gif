@@ -6,6 +6,7 @@ from PIL import Image
 
 from cast2gif.asciicast import AsciiCast
 from cast2gif.fonts import FontCollection
+from cast2gif.recording import InheritedTerminalSize
 from cast2gif.screen import CGAColor, rendered_size, to_rgb
 from cast2gif.terminal import ANSITerminal
 
@@ -94,3 +95,40 @@ def test_layout_rejects_invalid_dimensions(fonts: FontCollection) -> None:
         rendered_size(1, 0, fonts)
     with pytest.raises(ValueError, match="Line height"):
         ANSITerminal(1, 1).render(fonts, baseline_skip=-fonts.size)
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "expected"),
+    [(None, None, (10, 4)), (11, None, (11, 4)), (None, 6, (10, 6)), (3, 3, (3, 3))],
+)
+def test_screenshot_replays_resizes(
+    fonts: FontCollection, width: int | None, height: int | None, expected: tuple[int, int]
+) -> None:
+    recording = AsciiCast.load(
+        '{"version":3,"term":{"cols":2,"rows":2}}\n[0,"r","10x4"]\n[0,"o","A"]',
+        InheritedTerminalSize(width=width, height=height),
+    )
+    progress: list[tuple[int, int]] = []
+    output = BytesIO()
+    recording.screenshot(output, fonts, lambda i, n: progress.append((i, n)))
+    assert progress[-1] == (2, 2)
+    with Image.open(output) as screenshot:
+        assert screenshot.format == "PNG"
+        assert screenshot.size == rendered_size(*expected, fonts)
+
+
+def test_scrollback_survives_resize(fonts: FontCollection) -> None:
+    recording = AsciiCast.load(
+        '{"version":2,"width":12,"height":1}\n[0,"o","history\\r\\nnext"]\n[1,"r","5x2"]'
+    )
+    output = BytesIO()
+    recording.screenshot(output, fonts)
+    with Image.open(output) as screenshot:
+        assert screenshot.size == rendered_size(12, 3, fonts)
+        assert screenshot.crop((0, 0, screenshot.width, 30)).getbbox() is not None
+
+
+def test_unrenderable_resize_is_rejected(fonts: FontCollection) -> None:
+    recording = AsciiCast.load('{"version":2,"width":5,"height":1}\n[0,"r","900000000x10"]')
+    with pytest.raises(ValueError, match="grid|pixel"):
+        recording.screenshot(BytesIO(), fonts)

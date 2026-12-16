@@ -14,6 +14,7 @@ from typing import BinaryIO, Protocol, Self
 from PIL.ImageFont import FreeTypeFont
 
 from cast2gif.fonts import FontCollection
+from cast2gif.screen import rendered_size
 from cast2gif.terminal import ANSITerminal, InfiniteWidthTerminal
 
 
@@ -161,23 +162,41 @@ class TerminalRecording:
                     last = event.time
         return 1.0 / min_delta if min_delta is not None else 1.0
 
+    def _dimensions(self, event: TerminalResize | None = None) -> tuple[int, int]:
+        size = self.size
+        width, height = size.width, size.height
+        if event is not None and isinstance(size, InheritedTerminalSize | AutoTerminalSize):
+            if isinstance(size, InheritedTerminalSize) and size.width_was_inherited:
+                width = event.width
+            if size.height_was_inherited:
+                height = event.height
+        return width, height
+
+    def _apply(self, term: ANSITerminal, event: TerminalEvent) -> None:
+        if isinstance(event, TerminalOutput):
+            term.write(event.data)
+        elif isinstance(event, TerminalResize):
+            term.resize(*self._dimensions(event))
+
     def screenshot(
         self,
         output_stream: BinaryIO,
         font: FreeTypeFont | FontCollection,
         event_callback: Callable[[int, int], None] = lambda *_: None,
     ) -> None:
-        """Save the final screen and scrollback to an image stream."""
-        width = self.size.width
-        height = self.size.height
+        """Save the final screen and scrollback as a PNG, including recorded resizes."""
+        width, height = self._dimensions()
+        rendered_size(width, height, font)
         term = ANSITerminal(width, height, scrollback=None)
-        n = len(self.events)
-        for i, event in enumerate(self.events):
-            event_callback(i, n)
-            if not isinstance(event, TerminalOutput):
-                continue
-            term.write(event.data)
-        term.render(font, include_scrollback=True).save(output_stream)
+        count = len(self.events)
+        for i, event in enumerate(self.events, start=1):
+            if isinstance(event, TerminalResize):
+                rendered_size(*self._dimensions(event), font)
+            self._apply(term, event)
+            event_callback(i, count)
+        if not count:
+            event_callback(1, 1)
+        term.render(font, include_scrollback=True).save(output_stream, format="PNG")
 
     def render(
         self,
