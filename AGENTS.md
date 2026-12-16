@@ -29,6 +29,8 @@ Linux and macOS. Create a separate environment in each Git worktree.
 - `recording.py` captures PTY output and schedules rendering. Use monotonic elapsed seconds,
   preserve the caller's streams and terminal state, and reap child processes. Never execute
   commands from recording metadata.
+- `gif.py` rounds elapsed times to centiseconds and streams changed image regions. Test both
+  decoded frame durations and peak memory on repeated updates. Keep large samples out of Git.
 - `terminal.py` processes control sequences across writes. `screen.py` manages the grid,
   cursor, scrollback, and drawing. Keep dimensions positive, rows fixed-width, and the cursor
   inside the active screen. Exercise these invariants with property tests.
