@@ -26,9 +26,11 @@ Linux and macOS. Create a separate environment in each Git worktree.
   binary image bytes on stdout when requested. Test both command entry points.
 - `asciicast.py` parses recordings. Test synthetic JSON lines, including fragmented output,
   without storing sensitive terminal sessions in the repository.
-- `recording.py` captures PTY output and schedules rendering. Use monotonic elapsed seconds,
-  preserve the caller's streams and terminal state, and reap child processes. Never execute
-  commands from recording metadata.
+- `recording.py` timestamps output with monotonic elapsed seconds and schedules rendering.
+  Never execute commands from recording metadata.
+- `_pty.py` starts the child, relays terminal bytes, restores the caller's terminal, and reaps
+  the child. Test real PTYs on Linux and macOS. Distinguish startup errors from a recorded
+  command's exit status. Publish the image before propagating that status.
 - `gif.py` rounds elapsed times to centiseconds and streams changed image regions. Test both
   decoded frame durations and peak memory on repeated updates. Keep large samples out of Git.
 - `terminal.py` processes control sequences across writes. `screen.py` manages the grid,

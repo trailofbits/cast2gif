@@ -42,16 +42,32 @@ recorded sizes. Use `--width` or `--height` to fix each dimension independently.
 font size if output exceeds 64 million pixels or GIF dimensions exceed 65,535 pixels.
 Cast2Gif limits terminal grids to two million cells.
 
-To save a screenshot of a command, place all Cast2Gif options before `--exec`.
-Everything that follows it belongs to the command.
-
-```sh
-cast2gif --screenshot --output ls.png --exec ls -l
-```
-
 Use `--font` repeatedly to select fallback fonts in order. By default, Cast2Gif
 tries Fira Code, Hack, and Source Code Pro. Run `cast2gif --help` for the full
 list of options.
+
+## Record a command
+
+Place all Cast2Gif options before `--exec` or `-c`. Everything that follows belongs to the
+command. Cast2Gif runs the executable directly in a pseudoterminal. Use `--hide-prompt` to
+omit the command line from the image, or set the prompt with `--ps1`.
+
+```sh
+cast2gif --screenshot --output ls.png --exec ls -l
+cast2gif --hide-prompt -o - --exec python --version > version.gif
+cast2gif --ignore-nonzero-exits --exec git diff --exit-code
+```
+
+The default destination is `cast2gif.gif` or `cast2gif.png` for a screenshot. When you save to
+a file, Cast2Gif also shows live command output. With `-o -`, stdout contains only the image.
+Interactive input uses normal terminal echo. Cast2Gif disables echo for redirected input
+so that the recording includes only what the command prints.
+
+If the command fails, Cast2Gif still saves the image, warns on stderr, and returns the
+command's exit code. If a signal ends the command, the exit code is 128 plus the signal number.
+Use `--quiet` to suppress warnings and progress. Use `--ignore-nonzero-exits` to return success
+after saving the image. This option keeps the warning and still reports errors when the
+command cannot start or the conversion fails.
 
 ## Development
 

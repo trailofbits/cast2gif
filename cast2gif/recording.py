@@ -1,18 +1,14 @@
 import codecs
 import errno
 import os
-import pty
-import sys
-import termios
-import tty
 from collections.abc import Callable, Iterable, Iterator
-from select import select
 from time import monotonic
 from typing import BinaryIO, Protocol, Self
 
 from PIL import Image
 from PIL.ImageFont import FreeTypeFont
 
+from cast2gif._pty import relay_pty, run_pty
 from cast2gif.fonts import FontCollection
 from cast2gif.gif import Frame, frame_delays, write_gif
 from cast2gif.screen import rendered_size
@@ -131,11 +127,21 @@ class TerminalRecording:
         terminal_size: TerminalSize | None = None,
         encoding: str = "utf-8",
         ps1: str | None = None,
+        *,
+        echo: bool = True,
     ) -> Self:
-        """Record a command and optionally prepend a prompt at time zero."""
+        """Record a command on a PTY and optionally prepend a prompt at time zero.
+
+        Set echo to false to reserve stdout for a binary image. The recording's
+        return_value is the exit code or the negative signal number.
+
+        Raises:
+            OSError: The command cannot start or a terminal operation fails.
+            ValueError: The command or requested terminal size is invalid.
+        """
         argv = list(argv)
         recorder = TerminalRecorder(
-            recording=cls(terminal_size or InheritedTerminalSize()), encoding=encoding
+            recording=cls(terminal_size or InheritedTerminalSize()), encoding=encoding, echo=echo
         )
         recording = recorder.record(argv)
         if ps1 is not None:
@@ -258,52 +264,16 @@ def _draw_frames(
 
 
 class TerminalRecorder[R: TerminalRecording]:
-    def __init__(self, recording: R, encoding: str = "utf-8") -> None:
+    def __init__(self, recording: R, encoding: str = "utf-8", *, echo: bool = True) -> None:
         self.recording: R = recording
+        self.echo = echo
         self.started_at = monotonic()
-        self.decoder = codecs.getincrementaldecoder(encoding)()
-
-    def spawn(self, argv: Iterable[str]) -> int:
-        """Create a spawned process."""
-        if not isinstance(argv, list) and not isinstance(argv, tuple):
-            argv = list(argv)
-        sys.audit("pty.spawn", argv)
-        pid, master_fd = pty.fork()
-        if pid == pty.CHILD:
-            os.execlp(argv[0], *argv)
-
-        try:
-            mode = termios.tcgetattr(pty.STDIN_FILENO)
-            tty.setraw(pty.STDIN_FILENO)
-        except termios.error:
-            mode = None
-        try:
-            self._relay(master_fd)
-        finally:
-            if mode is not None:
-                termios.tcsetattr(pty.STDIN_FILENO, termios.TCSAFLUSH, mode)
-            os.close(master_fd)
-            _, status = os.waitpid(pid, 0)
-        return status
+        self.decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
 
     def _relay(self, master_fd: int) -> None:
-        fds = [master_fd, pty.STDIN_FILENO]
-        while True:
-            ready, _, _ = select(fds, [], [])
-            if master_fd in ready:
-                data = self.read(master_fd)
-                if not data:
-                    break
-                os.write(pty.STDOUT_FILENO, data)
-            if pty.STDIN_FILENO in ready:
-                data = os.read(pty.STDIN_FILENO, 1024)
-                if not data:
-                    fds.remove(pty.STDIN_FILENO)
-                while data:
-                    n = os.write(master_fd, data)
-                    data = data[n:]
+        relay_pty(master_fd, self.read, echo=self.echo)
 
-    def read(self, fd: int, num_bytes: int = 255) -> bytes:
+    def read(self, fd: int, num_bytes: int = 4096) -> bytes:
         """Read terminal bytes and append any complete text with an elapsed timestamp."""
         try:
             data = os.read(fd, num_bytes)
@@ -311,17 +281,7 @@ class TerminalRecorder[R: TerminalRecording]:
             if exc.errno != errno.EIO:
                 raise
             data = b""
-        if not data:
-            try:
-                new_term_text = self.decoder.decode(b"", True)
-            except UnicodeDecodeError:
-                sys.stderr.write(
-                    "Warning: reached the end of the program output while decoding UTF-8; "
-                    "ignoring...\n"
-                )
-                new_term_text = ""
-        else:
-            new_term_text = self.decoder.decode(data)
+        new_term_text = self.decoder.decode(data, final=not data)
         if new_term_text:
             self.recording.events.append(
                 TerminalOutput(data=new_term_text, time=monotonic() - self.started_at)
@@ -329,6 +289,10 @@ class TerminalRecorder[R: TerminalRecording]:
         return data
 
     def record(self, argv: Iterable[str]) -> R:
-        retval = self.spawn(argv)
-        self.recording.return_value = retval
+        """Record the output and decoded exit status of a terminal command."""
+        size = self.recording.size
+        width = InheritedTerminalSize().width if isinstance(size, AutoTerminalSize) else size.width
+        self.started_at = monotonic()
+        self.recording.return_value = run_pty(list(argv), (size.height, width), self._relay)
+        self.recording.duration = monotonic() - self.started_at
         return self.recording
