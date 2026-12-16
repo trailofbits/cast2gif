@@ -2,9 +2,11 @@ import os
 import signal
 import subprocess
 import sys
+from io import BytesIO
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from cast2gif.recording import (
     AutoTerminalSize,
@@ -71,3 +73,50 @@ def test_start_failure_preserves_existing_file(tmp_path: Path) -> None:
 def test_invalid_command_dimensions(width: int) -> None:
     with pytest.raises(ValueError, match="dimensions"):
         TerminalRecording.record(["missing"], terminal_size=FixedTerminalSize(width))
+
+
+@pytest.mark.parametrize(("flag", "expected"), [([], "GIF"), (["--screenshot"], "PNG")])
+def test_command_image_stdout(flag: list[str], expected: str) -> None:
+    script = "import os; os.write(1, b'hello'); os.write(2, b'warning')"
+    result = subprocess.run(
+        ["cast2gif", *flag, "-o", "-", "--exec", sys.executable, "-c", script],
+        input=b"",
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith(b"GIF" if expected == "GIF" else b"\x89PNG")
+    with Image.open(BytesIO(result.stdout)) as image:
+        image.load()
+        assert image.format == expected
+    assert not result.stderr
+
+
+@pytest.mark.parametrize("data", [b"", b"tail", b"first\nsecond\n"])
+def test_piped_input_reaches_eof(tmp_path: Path, data: bytes) -> None:
+    script = "import sys; print('read:', repr(sys.stdin.buffer.read()))"
+    result = subprocess.run(
+        ["cast2gif", "-o", tmp_path / "out.gif", "--exec", sys.executable, "-c", script],
+        input=data,
+        capture_output=True,
+        timeout=5,
+    )
+    assert result.returncode == 0, result.stderr
+    assert b"read: " + repr(data).encode() in result.stdout
+    assert not result.stderr
+
+
+def test_duplex_stream() -> None:
+    line = b"through the terminal\n"
+    data = line * 1024
+    command = f"import sys; print('A'*60000); assert sys.stdin.buffer.read() == {line!r}*1024"
+    script = (
+        "import sys; from cast2gif.recording import TerminalRecording; "
+        f"recording = TerminalRecording.record([sys.executable, '-c', {command!r}]); "
+        "sys.exit(recording.return_value)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], input=data, capture_output=True, timeout=10
+    )
+    assert result.returncode == 0, result.stdout[-200:]
+    assert result.stdout.count(b"A") == 60000

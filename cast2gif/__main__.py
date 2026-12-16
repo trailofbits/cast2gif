@@ -115,7 +115,10 @@ def _load(args: argparse.Namespace) -> TerminalRecording:
     if args.exec:
         ps1 = args.ps1 if args.ps1 is not None else os.getenv("PS1", "\x1b[32m$\x1b[0m ")
         recording = TerminalRecording.record(
-            args.exec, ps1=None if args.hide_prompt else ps1, terminal_size=size
+            args.exec,
+            ps1=None if args.hide_prompt else ps1,
+            terminal_size=size,
+            echo=args.output != "-",
         )
         if recording.return_value != 0 and not args.quiet:
             sys.stderr.write(f"Warning: command exited with status {recording.return_value}\n")

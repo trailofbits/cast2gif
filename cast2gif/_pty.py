@@ -1,5 +1,6 @@
 """Start command recordings in a dedicated controlling terminal."""
 
+import errno
 import os
 import pty
 import signal
@@ -8,6 +9,7 @@ import termios
 import tty
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
+from select import select
 from typing import Never
 
 
@@ -67,3 +69,50 @@ def run_pty(argv: list[str], size: tuple[int, int], relay: Callable[[int], None]
             os.close(master)
             _, status = os.waitpid(pid, 0)
     return os.waitstatus_to_exitcode(status)
+
+
+def _send_input(master: int, data: bytes) -> bytes:
+    try:
+        return data[os.write(master, data) :]
+    except BlockingIOError:
+        return data
+    except OSError as exc:
+        if exc.errno != errno.EIO:
+            raise
+        # Linux reports EIO when the slave closes. Drain any remaining output.
+        return b""
+
+
+def _input_chunk() -> tuple[bytes, bool]:
+    data = os.read(pty.STDIN_FILENO, 1024)
+    if data:
+        return data, True
+    # In canonical mode the first EOF flushes a partial line and the second ends input.
+    return b"\x04\x04", False
+
+
+def _echo_output(data: bytes) -> None:
+    while data:
+        data = data[os.write(pty.STDOUT_FILENO, data) :]
+
+
+def relay_pty(master: int, read: Callable[[int], bytes], *, echo: bool) -> None:
+    """Forward input while draining child output without blocking on a full PTY."""
+    os.set_blocking(master, False)
+    pending = b""
+    input_open = True
+    while True:
+        readers = [master]
+        if input_open and not pending:
+            readers.append(pty.STDIN_FILENO)
+        readable, writable, _ = select(readers, [master] if pending else [], [])
+        if master in readable:
+            data = read(master)
+            if not data:
+                return
+            if echo:
+                _echo_output(data)
+        if pty.STDIN_FILENO in readable:
+            pending, input_open = _input_chunk()
+        if master in writable:
+            pending = _send_input(master, pending)
