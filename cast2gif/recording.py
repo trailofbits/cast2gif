@@ -1,67 +1,49 @@
 import codecs
+import errno
 import math
 import os
 import pty
-from select import select
 import sys
 import termios
-import time as time_module
 import tty
-from typing import BinaryIO, Callable, Generic, Iterable, List, Optional, Type, TypeVar, Union
+from collections.abc import Callable, Iterable
+from select import select
+from time import monotonic
+from typing import BinaryIO, Protocol, Self
 
 from PIL.ImageFont import FreeTypeFont
 
-from .fonts import FontCollection
-from .terminal import ANSITerminal, InfiniteWidthTerminal
-
-
-C = TypeVar("C")
+from cast2gif.fonts import FontCollection
+from cast2gif.terminal import ANSITerminal, InfiniteWidthTerminal
 
 
 class TerminalEvent:
-    def __init__(self, time: Optional[float] = None):
-        if time is None:
-            time = time_module.time()
+    def __init__(self, time: float = 0.0) -> None:
         self.time: float = time
 
 
 class TerminalOutput(TerminalEvent):
-    def __init__(self, data: str, time: Optional[float] = None):
+    def __init__(self, data: str, time: float = 0.0) -> None:
         super().__init__(time)
         self.data: str = data
 
 
-from typing import Protocol, runtime_checkable
-
-
-@runtime_checkable
-class ConstantTerminalSize(Protocol):
-    width: int
-    height: int
-
-
-@runtime_checkable
-class DynamicTerminalSize(Protocol):
+class TerminalSize(Protocol):
     @property
-    def width(self) -> int:
-        return 0
+    def width(self) -> int: ...
 
     @property
-    def height(self) -> int:
-        return 0
+    def height(self) -> int: ...
 
 
-TerminalSize = Union[ConstantTerminalSize, DynamicTerminalSize]
-
-
-class FixedTerminalSize(ConstantTerminalSize):
-    def __init__(self, width: int = 80, height: int = 24):
+class FixedTerminalSize:
+    def __init__(self, width: int = 80, height: int = 24) -> None:
         self.width: int = width
         self.height: int = height
 
 
 class InheritedTerminalSize(FixedTerminalSize):
-    def __init__(self, width: Optional[int] = None, height: Optional[int] = None):
+    def __init__(self, width: int | None = None, height: int | None = None) -> None:
         self.width_was_inherited: bool = width is None
         self.height_was_inherited: bool = height is None
         if width is None or height is None:
@@ -80,9 +62,9 @@ class InheritedTerminalSize(FixedTerminalSize):
         super().__init__(width=width, height=height)
 
 
-class AutoTerminalSize(DynamicTerminalSize):
-    def __init__(self):
-        self.recording: Optional[TerminalRecording] = None
+class AutoTerminalSize:
+    def __init__(self) -> None:
+        self.recording: TerminalRecording | None = None
         self._width: int = -1
         self._height: int = -1
 
@@ -92,11 +74,11 @@ class AutoTerminalSize(DynamicTerminalSize):
             return InheritedTerminalSize().width
         elif self._width < 0:
             term = InfiniteWidthTerminal()
-            for i, event in enumerate(self.recording.events):
+            for event in self.recording.events:
                 if not isinstance(event, TerminalOutput):
                     continue
                 term.write(event.data)
-            self._width = term.maximum_width
+            self._width = max(1, term.maximum_width)
         return self._width
 
     @property
@@ -107,41 +89,55 @@ class AutoTerminalSize(DynamicTerminalSize):
 
 
 class TerminalRecording:
-    def __init__(self, terminal_size: TerminalSize = InheritedTerminalSize()):
-        self._size: TerminalSize = None  # type: ignore
-        self.size = terminal_size
-        self.return_value: Optional[int] = None
-        self.events: List[TerminalEvent] = []
+    def __init__(self, terminal_size: TerminalSize | None = None) -> None:
+        self._size = self._bind_size(terminal_size or InheritedTerminalSize())
+        self.return_value: int | None = None
+        self.events: list[TerminalEvent] = []
 
     @property
     def size(self) -> TerminalSize:
         return self._size
 
     @size.setter
-    def size(self, new_size: TerminalSize):
+    def size(self, new_size: TerminalSize) -> None:
+        if new_size is self._size:
+            return
+        size = self._bind_size(new_size)
         if isinstance(self._size, AutoTerminalSize):
             self._size.recording = None
+        self._size = size
+
+    def _bind_size(self, new_size: TerminalSize) -> TerminalSize:
         if isinstance(new_size, AutoTerminalSize):
             if new_size.recording is not None and new_size.recording is not self:
-                raise ValueError("The auto terminal size object is already assigned to a different recording")
+                raise ValueError(
+                    "The auto terminal size object is already assigned to a different recording"
+                )
             new_size.recording = self
-        self._size = new_size
+        return new_size
 
     @classmethod
-    def record(cls: Type[C], argv: Iterable[str], terminal_size: TerminalSize = InheritedTerminalSize(),
-               encoding: str = "utf-8", ps1: Optional[str] = None) -> C:
-        recorder = TerminalRecorder(recording=cls(terminal_size), encoding=encoding)
+    def record(
+        cls,
+        argv: Iterable[str],
+        terminal_size: TerminalSize | None = None,
+        encoding: str = "utf-8",
+        ps1: str | None = None,
+    ) -> Self:
+        """Record a command and optionally prepend a prompt at time zero."""
+        argv = list(argv)
+        recorder = TerminalRecorder(
+            recording=cls(terminal_size or InheritedTerminalSize()), encoding=encoding
+        )
         recording = recorder.record(argv)
         if ps1 is not None:
-            new_events: List[TerminalEvent] = [
-                TerminalOutput(f"{ps1}{' '.join(argv)}\n", 0.0)
-            ]
+            new_events: list[TerminalEvent] = [TerminalOutput(f"{ps1}{' '.join(argv)}\n", 0.0)]
             recording.events = new_events + recording.events
         return recording
 
-    def calculate_optimal_fps(self, idle_time_limit: Optional[float] = None) -> float:
-        min_delta: Optional[float] = None
-        last: Optional[float] = None
+    def calculate_optimal_fps(self, idle_time_limit: float | None = None) -> float:
+        min_delta: float | None = None
+        last: float | None = None
         for event in self.events:
             if not isinstance(event, TerminalOutput):
                 continue
@@ -157,23 +153,17 @@ class TerminalRecording:
                     else:
                         min_delta = min(min_delta, delta)
                     last = event.time
-        if min_delta is None or min_delta == 0.0:
-            return 0
-        else:
-            return 1.0 / min_delta
+        return 1.0 / min_delta if min_delta is not None else 1.0
 
     def screenshot(
-            self,
-            output_stream: BinaryIO,
-            font: Union[FreeTypeFont, FontCollection],
-            event_callback: Callable[[int, int], None] = lambda *_: None
-    ):
+        self,
+        output_stream: BinaryIO,
+        font: FreeTypeFont | FontCollection,
+        event_callback: Callable[[int, int], None] = lambda *_: None,
+    ) -> None:
+        """Save the final screen and scrollback to an image stream."""
         width = self.size.width
         height = self.size.height
-        if width is None:
-            width = 80
-        if height is None:
-            height = 24
         term = ANSITerminal(width, height, scrollback=None)
         n = len(self.events)
         for i, event in enumerate(self.events):
@@ -184,24 +174,23 @@ class TerminalRecording:
         term.render(font, include_scrollback=True).save(output_stream)
 
     def render(
-            self,
-            output_stream: BinaryIO,
-            font: Union[FreeTypeFont, FontCollection],
-            fps: Optional[float] = None,
-            idle_time_limit: int = 0,
-            loop: int = 0,
-            frame_callback: Callable[[int, int], None] = lambda *_: None
-    ):
+        self,
+        output_stream: BinaryIO,
+        font: FreeTypeFont | FontCollection,
+        fps: float | None = None,
+        idle_time_limit: float | None = None,
+        loop: int = 0,
+        *,
+        frame_callback: Callable[[int, int], None] = lambda *_: None,
+    ) -> None:
+        """Render timed output events to a GIF."""
         width = self.size.width
         height = self.size.height
-        if width is None:
-            width = 80
-        if height is None:
-            height = 24
         images = []
         if fps is None:
-            fps = math.ceil(self.calculate_optimal_fps(idle_time_limit=idle_time_limit))
-        num_frames: int = math.ceil(self.events[-1].time) * fps
+            fps = math.ceil(self.calculate_optimal_fps(idle_time_limit))
+        end = self.events[-1].time if self.events else 0.0
+        num_frames = math.ceil(end * fps)
         offset = 0
         term = ANSITerminal(width, height)
         if idle_time_limit is None or idle_time_limit <= 0:
@@ -210,43 +199,42 @@ class TerminalRecording:
             max_idle_frames = int(idle_time_limit * fps + 0.5)
         idle_frames = 0
         for frame in range(num_frames + 1):
-            frame_callback(frame, num_frames)
+            frame_callback(frame + 1, num_frames + 1)
 
-            frame_start = float(frame) / float(fps)
-            frame_end = frame_start + 1.0 / float(fps)
-            is_idle = True
-            for event in self.events[offset:]:
-                if not isinstance(event, TerminalOutput):
-                    continue
-                elif event.time >= frame_end:
-                    break
-                offset += 1
-                is_idle = False
-                term.write(event.data)
-            if is_idle:
+            next_offset = self._advance(term, offset, (frame + 1) / fps)
+            if next_offset == offset:
                 idle_frames += 1
                 if idle_frames >= max_idle_frames:
-                    # drop this frame to stay within the idle_time_limit
                     continue
             else:
                 idle_frames = 0
 
+            offset = next_offset
             images.append(term.render(font))
-
             term.bell = False
 
-        images[0].save(output_stream, save_all=True,
-                       append_images=images[1:],
-                       duration=1000.0 / float(fps),
-                       loop=loop)
+        images[0].save(
+            output_stream,
+            format="GIF",
+            save_all=True,
+            append_images=images[1:],
+            duration=1000.0 / float(fps),
+            loop=loop,
+        )
+
+    def _advance(self, term: ANSITerminal, offset: int, end: float) -> int:
+        while offset < len(self.events) and self.events[offset].time < end:
+            event = self.events[offset]
+            if isinstance(event, TerminalOutput):
+                term.write(event.data)
+            offset += 1
+        return offset
 
 
-R = TypeVar("R", bound=TerminalRecording)
-
-
-class TerminalRecorder(Generic[R]):
-    def __init__(self, recording: R, encoding: str = "utf-8"):
+class TerminalRecorder[R: TerminalRecording]:
+    def __init__(self, recording: R, encoding: str = "utf-8") -> None:
         self.recording: R = recording
+        self.started_at = monotonic()
         self.decoder = codecs.getincrementaldecoder(encoding)()
 
     def spawn(self, argv: Iterable[str]) -> int:
@@ -256,61 +244,62 @@ class TerminalRecorder(Generic[R]):
         sys.audit("pty.spawn", argv)
         pid, master_fd = pty.fork()
         if pid == pty.CHILD:
-            # we are running in the child, so execute the process:
             os.execlp(argv[0], *argv)
-            assert False  # this should never be reachable
+
         try:
             mode = termios.tcgetattr(pty.STDIN_FILENO)
             tty.setraw(pty.STDIN_FILENO)
-            restore = True
         except termios.error:
-            restore = False
-            mode = 0
+            mode = None
         try:
-
-            fds = [master_fd, pty.STDIN_FILENO]
-            while True:
-                rfds, wfds, xfds = select(fds, [], [])
-                if master_fd in rfds:
-                    data = self.read(master_fd)
-                    if not data:  # Reached EOF.
-                        break
-                    else:
-                        os.write(pty.STDOUT_FILENO, data)
-                if pty.STDIN_FILENO in rfds:
-                    data = os.read(pty.STDIN_FILENO, 1024)
-                    if not data:
-                        fds.remove(pty.STDIN_FILENO)
-                    else:
-                        while data:
-                            n = os.write(master_fd, data)
-                            data = data[n:]
-
-        except OSError:
-            pass
+            self._relay(master_fd)
         finally:
-            if restore:
+            if mode is not None:
                 termios.tcsetattr(pty.STDIN_FILENO, termios.TCSAFLUSH, mode)
+            os.close(master_fd)
+            _, status = os.waitpid(pid, 0)
+        return status
 
-        os.close(master_fd)
-        return os.waitpid(pid, 0)[1]
+    def _relay(self, master_fd: int) -> None:
+        fds = [master_fd, pty.STDIN_FILENO]
+        while True:
+            ready, _, _ = select(fds, [], [])
+            if master_fd in ready:
+                data = self.read(master_fd)
+                if not data:
+                    break
+                os.write(pty.STDOUT_FILENO, data)
+            if pty.STDIN_FILENO in ready:
+                data = os.read(pty.STDIN_FILENO, 1024)
+                if not data:
+                    fds.remove(pty.STDIN_FILENO)
+                while data:
+                    n = os.write(master_fd, data)
+                    data = data[n:]
 
     def read(self, fd: int, num_bytes: int = 255) -> bytes:
-        data = os.read(fd, num_bytes)
+        """Read terminal bytes and append any complete text with an elapsed timestamp."""
+        try:
+            data = os.read(fd, num_bytes)
+        except OSError as exc:
+            if exc.errno != errno.EIO:
+                raise
+            data = b""
         if not data:
-            # close the decoder, which will throw an error if the stream was incomplete:
             try:
-                new_term_text = self.decoder.decode(bytes(), True)
+                new_term_text = self.decoder.decode(b"", True)
             except UnicodeDecodeError:
-                sys.stderr.write("Warning: reached the end of the program output while decoding UTF-8; "
-                                 "ignoring...\n")
+                sys.stderr.write(
+                    "Warning: reached the end of the program output while decoding UTF-8; "
+                    "ignoring...\n"
+                )
                 new_term_text = ""
-            # we also have to close stdin, otherwise the pty will hang forever:
-            sys.stdin.close()
         else:
             new_term_text = self.decoder.decode(data)
         if new_term_text:
-            self.recording.events.append(TerminalOutput(data=new_term_text))
+            self.recording.events.append(
+                TerminalOutput(data=new_term_text, time=monotonic() - self.started_at)
+            )
         return data
 
     def record(self, argv: Iterable[str]) -> R:

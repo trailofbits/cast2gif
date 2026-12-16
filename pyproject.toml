@@ -51,6 +51,10 @@ ban-relative-imports = "all"
 [tool.ruff.lint.mccabe]
 max-complexity = 8
 
+[tool.ruff.lint.pylint]
+max-args = 8
+max-positional-args = 5
+
 [tool.ty.rules]
 all = "error"
 
