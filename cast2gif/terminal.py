@@ -21,17 +21,20 @@ class ANSITerminal(Screen):
     """Parse ANSI output across consecutive terminal writes."""
 
     class TerminalState(IntEnum):
-        OUTSIDE = 0
+        TEXT = 0
         ESC = 1
-        ESCBKT = 2
-        OSC = 3
+        ESC_INTERMEDIATE = 2
+        CSI = 3
+        SKIP_CSI = 4
+        OSC = 5
+        STRING = 6
 
     def __init__(self, width: int, height: int, scrollback: int | None = 0) -> None:
         super().__init__(width, height, scrollback=scrollback)
-        self._state = self.TerminalState.OUTSIDE
+        self._state = self.TerminalState.TEXT
         self._esc = ""
         self._stored_pos: tuple[int, int] | None = None
-        self._last_char = ""
+        self._string_escape = False
 
     @override
     def write(
@@ -41,53 +44,91 @@ class ANSITerminal(Screen):
         background: CGAColor | None = None,
         attr: CGAAttribute | None = None,
     ) -> None:
-        """Consume a fragment of terminal output, retaining partial escape sequences."""
+        """Consume a fragment of output, retaining incomplete control sequences."""
         if char is None:
             return
         for c in char:
-            if c in "\x13\x14\x15":
-                continue
-            if self._state != self.TerminalState.OUTSIDE:
-                self._escape_character(c)
+            if c in "\x18\x1a":
+                self._state = self.TerminalState.TEXT
+            elif self._state in (self.TerminalState.OSC, self.TerminalState.STRING):
+                self._discard_string(c)
             elif c == "\x1b":
                 self._state = self.TerminalState.ESC
-            else:
+            elif "\x80" <= c <= "\x9f":
+                self._write_esc(chr(ord(c) - 64))
+            elif self._state == self.TerminalState.TEXT:
                 super().write(c, foreground, background, attr)
-            self._last_char = c
+            else:
+                self._escape_character(c)
+
+    def _discard_string(self, char: str) -> None:
+        terminated = char == "\x9c" or (char == "\\" and self._string_escape)
+        if terminated or (char == "\x07" and self._state == self.TerminalState.OSC):
+            self._state = self.TerminalState.TEXT
+        self._string_escape = char == "\x1b"
 
     def _escape_character(self, char: str) -> None:
-        if self._state == self.TerminalState.ESC:
+        if char < " " or char == "\x7f":
+            super().write(char)
+        elif self._state in (self.TerminalState.CSI, self.TerminalState.SKIP_CSI):
+            self._csi(char)
+        elif " " <= char <= "/":
+            self._state = self.TerminalState.ESC_INTERMEDIATE
+        elif self._state == self.TerminalState.ESC:
             self._write_esc(char)
-        elif self._state == self.TerminalState.ESCBKT:
-            self._write_escbkt(char)
-        elif char == "\x07" or (char == "\\" and self._last_char == "\x1b"):
-            self._state = self.TerminalState.OUTSIDE
+        else:
+            self._state = self.TerminalState.TEXT
 
     def _write_esc(self, char: str) -> None:
-        if char == "]":
-            self._state = self.TerminalState.OSC
-        elif char == "[":
-            self._state = self.TerminalState.ESCBKT
+        self._state = self.TerminalState.TEXT
+        if char == "[":
+            self._state = self.TerminalState.CSI
             self._esc = ""
-        elif char in "\030\031":
-            self._state = self.TerminalState.OUTSIDE
-        else:
-            raise NotImplementedError(f"Unsupported escape ESC \\x{ord(char):02x}")
+        elif char in "]PX^_":
+            self._string_escape = False
+            self._state = self.TerminalState.OSC if char == "]" else self.TerminalState.STRING
+        elif char == "7":
+            self._screen_command("s")
+        elif char == "8":
+            self._screen_command("u")
+        elif char in "DE":
+            self.index()
+            if char == "E":
+                self.move_to(col=0)
+        elif char == "M":
+            self.reverse_index()
 
-    def _write_escbkt(self, char: str) -> None:
-        if char in "ABeCaDdEFGHf`":
+    def _csi(self, char: str) -> None:
+        if "@" <= char <= "~":
+            if self._state == self.TerminalState.CSI:
+                self._dispatch_csi(char)
+            self._state = self.TerminalState.TEXT
+        elif len(self._esc) < 256 and char in "0123456789;?:":
+            self._esc += char
+        else:
+            self._state = self.TerminalState.SKIP_CSI
+
+    def _dispatch_csi(self, char: str) -> None:
+        if self._esc.startswith("?"):
+            if char in "hl":
+                self._private_modes(char == "h")
+        elif char in "ABeCaDdEFGHf`":
             self._move_cursor(char)
-        elif char in "JKsu":
+        elif char in "JKsuST":
             self._screen_command(char)
         elif char == "m":
             self._write_esc_m()
-        elif char in "STfinhl":
-            if char not in "hl" or self._esc != "?2004":
-                raise NotImplementedError(f"Unsupported escape ESC[{self._esc}{char}")
-        else:
-            self._esc += char
-            return
-        self._state = self.TerminalState.OUTSIDE
+        elif char == "r":
+            first, _, last = self._esc.partition(";")
+            self.set_margins(to_int(first, 1) - 1, to_int(last, self.height) - 1)
+
+    def _private_modes(self, enable: bool) -> None:
+        for mode in self._esc[1:].split(";"):
+            if mode == "25":
+                self.hide_cursor = not enable
+            elif mode == "7":
+                self.auto_wrap = enable
+                self._pending_wrap = False
 
     def _move_cursor(self, char: str) -> None:
         amount = max(1, to_int(self._esc, 1))
@@ -115,6 +156,10 @@ class ANSITerminal(Screen):
             self.clear(mode)
         elif char == "K":
             self.erase_line(mode)
+        elif char == "S":
+            self.scroll_up(max(1, mode))
+        elif char == "T":
+            self.scroll_down(max(1, mode))
         elif char == "s":
             self._stored_pos = (self.col, self.row)
         elif char == "u" and self._stored_pos is not None:

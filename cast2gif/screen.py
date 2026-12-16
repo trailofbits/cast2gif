@@ -88,6 +88,8 @@ class Screen:
         self.row: int = 0
         self.width: int = width
         self.height: int = height
+        self._top = 0
+        self._bottom = height - 1
         self.scrollback: int | None = scrollback
         self.scroll_buffer: list[list[ScreenCell | None]] = []
         self.screen: list[list[ScreenCell | None]] = []
@@ -167,10 +169,29 @@ class Screen:
 
     def _newline(self) -> None:
         self.move_to(col=0)
-        if self.row < self.height - 1:
-            self.row += 1
-        else:
+        self.index()
+
+    def set_margins(self, top: int, bottom: int) -> None:
+        """Set the inclusive, zero-based vertical scroll region."""
+        if 0 <= top < bottom < self.height:
+            self._top, self._bottom = top, bottom
+            self.move_to(0, 0)
+
+    def index(self) -> None:
+        """Move down a line, scrolling at the bottom margin."""
+        self._pending_wrap = False
+        if self.row == self._bottom:
             self.scroll_up()
+        else:
+            self.move_down()
+
+    def reverse_index(self) -> None:
+        """Move up a line, scrolling at the top margin."""
+        self._pending_wrap = False
+        if self.row == self._top:
+            self.scroll_down()
+        else:
+            self.move_up()
 
     def _put(
         self,
@@ -195,11 +216,23 @@ class Screen:
 
     def scroll_up(self, count: int = 1) -> None:
         """Scroll visible text up, respecting the scrollback limit."""
-        if not self.screen:
+        if not self.screen or count <= 0:
             return
-        count = min(count, self.height)
-        self._remember(self.screen[:count])
-        self.screen = self.screen[count:] + [self._blank_row() for _ in range(count)]
+        end = self._bottom + 1
+        count = min(count, end - self._top)
+        if self._top == 0 and end == self.height:
+            self._remember(self.screen[:count])
+        blanks = [self._blank_row() for _ in range(count)]
+        self.screen[self._top : end] = self.screen[self._top + count : end] + blanks
+
+    def scroll_down(self, count: int = 1) -> None:
+        """Scroll visible text down within the current margins."""
+        if not self.screen or count <= 0:
+            return
+        end = self._bottom + 1
+        count = min(count, end - self._top)
+        blanks = [self._blank_row() for _ in range(count)]
+        self.screen[self._top : end] = blanks + self.screen[self._top : end - count]
 
     def move_up(self, rows: int = 1) -> None:
         self.move_to(row=self.row - rows)
