@@ -1,4 +1,5 @@
 import sys
+from collections.abc import Iterator
 from copy import copy
 from enum import IntEnum
 from typing import override
@@ -32,6 +33,7 @@ class ANSITerminal(Screen):
 
     def __init__(self, width: int, height: int, scrollback: int | None = 0) -> None:
         super().__init__(width, height, scrollback=scrollback)
+        self._base_fg = CGAColor.GRAY
         self._state = self.TerminalState.TEXT
         self._esc = ""
         self._primary: ANSITerminal | None = None
@@ -60,6 +62,7 @@ class ANSITerminal(Screen):
             self.scrollback, self.scroll_buffer = saved.scrollback, saved.scroll_buffer
             self._stored_pos = saved._stored_pos
             self._top, self._bottom = saved._top, saved._bottom
+            self._base_fg = saved._base_fg
             self.foreground, self.background, self.attr = (
                 saved.foreground,
                 saved.background,
@@ -119,6 +122,19 @@ class ANSITerminal(Screen):
         elif char in "]PX^_":
             self._string_escape = False
             self._state = self.TerminalState.OSC if char == "]" else self.TerminalState.STRING
+        else:
+            self._esc_command(char)
+
+    def _esc_command(self, char: str) -> None:
+        if char == "c":
+            self._alternate_screen(False)
+            self._stored_pos = None
+            self._reset_rendition()
+            self.hide_cursor = False
+            self.auto_wrap = True
+            self._top, self._bottom = 0, self.height - 1
+            self.move_to(0, 0)
+            self.clear(2)
         elif char == "7":
             self._screen_command("s")
         elif char == "8":
@@ -199,41 +215,54 @@ class ANSITerminal(Screen):
         elif char == "u" and self._stored_pos is not None:
             self.move_to(*self._stored_pos)
 
+    def _reset_rendition(self) -> None:
+        self._base_fg = self.foreground = CGAColor.GRAY
+        self.background = CGAColor.BLACK
+        self.attr = CGAAttribute.PLAIN
+
     def _write_esc_m(self) -> None:
-        for field in self._esc.split(";"):
-            code = to_int(field, 0)
-            if code == 0:
-                self.foreground = CGAColor.GRAY
-                self.background = CGAColor.BLACK
-                self.attr = CGAAttribute.PLAIN
+        fields = iter(self._esc.split(";"))
+        for field in fields:
+            code = to_int(field, -1) if field else 0
+            if code in (38, 48, 58):
+                self._extended_color(code, fields)
+            elif code == 0:
+                self._reset_rendition()
             elif code == 7:
                 self.attr |= CGAAttribute.INVERSE
             elif code == 27:
                 self.attr &= ~CGAAttribute.INVERSE
-            elif code < 30:
-                self._set_intensity(code)
+            elif code == 1:
+                self.attr |= CGAAttribute.INTENSE
+            elif code in (2, 21, 22):
+                self.attr &= ~CGAAttribute.INTENSE
             else:
                 self._set_color(code)
+        bright = self.attr & CGAAttribute.INTENSE
+        self.foreground = CGAColor(self._base_fg | bright)
 
-    def _set_intensity(self, code: int) -> None:
-        if code == 1:
-            self.foreground = CGAColor(self.foreground | CGAAttribute.INTENSE)
-        elif code in (2, 21, 22):
-            self.foreground = CGAColor(self.foreground & 7)
-        elif code == 5:
-            self.background = CGAColor(self.background | CGAAttribute.INTENSE)
-        elif code == 25:
-            self.background = CGAColor(self.background & 7)
+    def _extended_color(self, code: int, fields: Iterator[str]) -> None:
+        mode = next(fields, "")
+        if mode == "2":
+            for _ in range(3):
+                next(fields, None)
+        elif mode == "5":
+            index = to_int(next(fields, ""), -1)
+            if code != 58 and 0 <= index < 16:
+                base = 30 if code == 38 else 40
+                self._set_color(base + index % 8 + (60 if index >= 8 else 0))
 
     def _set_color(self, code: int) -> None:
-        if code in range(30, 38):
-            bright = self.foreground & CGAAttribute.INTENSE
-            self.foreground = CGAColor(bright | ansi_to_cga(code - 30))
+        if code == 39:
+            self._base_fg = CGAColor.GRAY
+        elif code == 49:
+            self.background = CGAColor.BLACK
+        elif code in range(30, 38):
+            self._base_fg = ansi_to_cga(code - 30)
         elif code in range(40, 48):
-            bright = self.background & CGAAttribute.INTENSE
-            self.background = CGAColor(bright | ansi_to_cga(code - 40))
+            self.background = ansi_to_cga(code - 40)
         elif code in range(90, 98):
-            self.foreground = CGAColor(ansi_to_cga(code - 90) | CGAAttribute.INTENSE)
+            self._base_fg = CGAColor(ansi_to_cga(code - 90) | CGAAttribute.INTENSE)
         elif code in range(100, 108):
             self.background = CGAColor(ansi_to_cga(code - 100) | CGAAttribute.INTENSE)
 

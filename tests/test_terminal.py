@@ -84,3 +84,39 @@ def test_automatic_width_measures_both_buffers() -> None:
     term.write("abc\x1b[?1049h123456\x1b[?1049ld")
     assert term.maximum_width == 6
     assert term.col == 4
+
+
+def test_sgr_resets_and_bright_colors() -> None:
+    term = ANSITerminal(12, 1)
+    term.write("\x1b[1;31;104mA\x1b[22;42mB\x1b[1;39;49mC\x1b[91;22mD\x1b[32mE\x1b[mF")
+    assert [(c.foreground, c.background) for c in term.screen[0] if c] == [
+        (CGAColor.LIGHT_RED, CGAColor.LIGHT_BLUE),
+        (CGAColor.RED, CGAColor.GREEN),
+        (CGAColor.WHITE, CGAColor.BLACK),
+        (CGAColor.LIGHT_RED, CGAColor.BLACK),
+        (CGAColor.GREEN, CGAColor.BLACK),
+        (CGAColor.GRAY, CGAColor.BLACK),
+    ]
+
+
+def test_extended_colors_do_not_reinterpret_components_as_attributes() -> None:
+    term = ANSITerminal(8, 1)
+    term.write("\x1b[32;41mA\x1b[38;5;130mB\x1b[48;2;0;7;1mC\x1b[38:2::5:1:0mD")
+    term.write("\x1b[38;5;9;49mE")
+    for c in term.screen[0][:4]:
+        assert c is not None
+        assert c.foreground == CGAColor.GREEN and c.background == CGAColor.RED
+        assert not c.attr
+    last = term.screen[0][4]
+    assert last is not None
+    assert last.foreground == CGAColor.LIGHT_RED and last.background == CGAColor.BLACK
+
+
+def test_terminal_reset_restores_defaults() -> None:
+    term = ANSITerminal(3, 2)
+    term.write("old\x1b[?25l\x1b[31;47;7;1m\x1bcX")
+    assert not term.hide_cursor
+    assert term.foreground == CGAColor.GRAY
+    assert term.background == CGAColor.BLACK
+    assert not term.attr
+    assert [c.value for c in term.screen[0] if c] == ["X"]
