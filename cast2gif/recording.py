@@ -3,8 +3,6 @@ import errno
 import os
 import pty
 import sys
-import termios
-import tty
 from collections.abc import Callable, Iterable, Iterator
 from select import select
 from time import monotonic
@@ -13,6 +11,7 @@ from typing import BinaryIO, Protocol, Self
 from PIL import Image
 from PIL.ImageFont import FreeTypeFont
 
+from cast2gif._pty import run_pty
 from cast2gif.fonts import FontCollection
 from cast2gif.gif import Frame, frame_delays, write_gif
 from cast2gif.screen import rendered_size
@@ -263,29 +262,6 @@ class TerminalRecorder[R: TerminalRecording]:
         self.started_at = monotonic()
         self.decoder = codecs.getincrementaldecoder(encoding)()
 
-    def spawn(self, argv: Iterable[str]) -> int:
-        """Create a spawned process."""
-        if not isinstance(argv, list) and not isinstance(argv, tuple):
-            argv = list(argv)
-        sys.audit("pty.spawn", argv)
-        pid, master_fd = pty.fork()
-        if pid == pty.CHILD:
-            os.execlp(argv[0], *argv)
-
-        try:
-            mode = termios.tcgetattr(pty.STDIN_FILENO)
-            tty.setraw(pty.STDIN_FILENO)
-        except termios.error:
-            mode = None
-        try:
-            self._relay(master_fd)
-        finally:
-            if mode is not None:
-                termios.tcsetattr(pty.STDIN_FILENO, termios.TCSAFLUSH, mode)
-            os.close(master_fd)
-            _, status = os.waitpid(pid, 0)
-        return status
-
     def _relay(self, master_fd: int) -> None:
         fds = [master_fd, pty.STDIN_FILENO]
         while True:
@@ -329,6 +305,10 @@ class TerminalRecorder[R: TerminalRecording]:
         return data
 
     def record(self, argv: Iterable[str]) -> R:
-        retval = self.spawn(argv)
-        self.recording.return_value = retval
+        """Record the output and decoded exit status of a terminal command."""
+        size = self.recording.size
+        width = InheritedTerminalSize().width if isinstance(size, AutoTerminalSize) else size.width
+        self.started_at = monotonic()
+        self.recording.return_value = run_pty(list(argv), (size.height, width), self._relay)
+        self.recording.duration = monotonic() - self.started_at
         return self.recording

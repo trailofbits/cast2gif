@@ -1,0 +1,69 @@
+"""Start command recordings in a dedicated controlling terminal."""
+
+import os
+import pty
+import signal
+import sys
+import termios
+import tty
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, suppress
+from typing import Never
+
+
+def _exec(argv: list[str], size: tuple[int, int], error_fd: int) -> Never:
+    try:
+        termios.tcsetwinsize(pty.STDIN_FILENO, size)
+        os.execvp(argv[0], argv)
+    except BaseException as exc:
+        message = str(exc) or type(exc).__name__
+        os.write(error_fd, message.encode("utf-8", errors="replace")[:512])
+    finally:
+        # A failed exec must never unwind the parent's file and terminal cleanup.
+        os._exit(127)
+
+
+@contextmanager
+def _raw_stdin() -> Generator[None]:
+    if not os.isatty(pty.STDIN_FILENO):
+        yield
+        return
+    mode = tty.setraw(pty.STDIN_FILENO, termios.TCSANOW)
+    try:
+        yield
+    finally:
+        termios.tcsetattr(pty.STDIN_FILENO, termios.TCSANOW, mode)
+
+
+def run_pty(argv: list[str], size: tuple[int, int], relay: Callable[[int], None]) -> int:
+    """Run a command at the given (rows, columns) and return its decoded exit status.
+
+    Raises:
+        ValueError: The command or dimensions are invalid.
+        OSError: The child could not start or the terminal relay failed.
+    """
+    if not argv or not argv[0]:
+        raise ValueError("Provide a command to record.")
+    if min(size) < 1 or max(size) > 65535:
+        raise ValueError("Command terminal dimensions must be between 1 and 65535.")
+    sys.audit("pty.spawn", argv)
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb") as startup, os.fdopen(writer, "wb") as errors:
+        pid, master = pty.fork()
+        if pid == pty.CHILD:
+            _exec(argv, size, writer)
+        errors.close()
+        try:
+            # The write end closes automatically on a successful exec.
+            if message := startup.read():
+                raise OSError(f"Cannot run {argv[0]!r}: {message.decode(errors='replace')}")
+            with _raw_stdin():
+                relay(master)
+        except BaseException:
+            with suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+            raise
+        finally:
+            os.close(master)
+            _, status = os.waitpid(pid, 0)
+    return os.waitstatus_to_exitcode(status)
