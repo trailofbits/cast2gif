@@ -28,6 +28,15 @@ class TerminalOutput(TerminalEvent):
         self.data: str = data
 
 
+class TerminalResize(TerminalEvent):
+    """A recorded terminal size change in columns and rows."""
+
+    def __init__(self, width: int, height: int, time: float) -> None:
+        super().__init__(time)
+        self.width = width
+        self.height = height
+
+
 class TerminalSize(Protocol):
     @property
     def width(self) -> int: ...
@@ -63,10 +72,11 @@ class InheritedTerminalSize(FixedTerminalSize):
 
 
 class AutoTerminalSize:
-    def __init__(self) -> None:
+    def __init__(self, height: int | None = None) -> None:
         self.recording: TerminalRecording | None = None
         self._width: int = -1
-        self._height: int = -1
+        self.height_was_inherited = height is None
+        self.height = InheritedTerminalSize(height=height).height
 
     @property
     def width(self) -> int:
@@ -81,17 +91,13 @@ class AutoTerminalSize:
             self._width = max(1, term.maximum_width)
         return self._width
 
-    @property
-    def height(self) -> int:
-        if self._height < 0:
-            self._height = InheritedTerminalSize().height
-        return self._height
-
 
 class TerminalRecording:
     def __init__(self, terminal_size: TerminalSize | None = None) -> None:
         self._size = self._bind_size(terminal_size or InheritedTerminalSize())
         self.return_value: int | None = None
+        self.duration = 0.0
+        self.idle_time_limit = 0.0
         self.events: list[TerminalEvent] = []
 
     @property
