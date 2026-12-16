@@ -6,6 +6,7 @@ import sys
 import termios
 from io import BytesIO
 from pathlib import Path
+from select import select
 
 import pytest
 from PIL import Image
@@ -142,3 +143,138 @@ def test_tty_restoration(tmp_path: Path) -> None:
     finally:
         os.close(master)
         os.close(slave)
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected", "warning"),
+    [
+        ([], 7, True),
+        (["--quiet"], 7, False),
+        (["--ignore-nonzero-exits"], 0, True),
+        (["--quiet", "--ignore-nonzero-exits"], 0, False),
+    ],
+)
+@pytest.mark.parametrize("entry", [["cast2gif"], [sys.executable, "-m", "cast2gif"]])
+def test_exit_policy(flags: list[str], expected: int, warning: bool, entry: list[str]) -> None:
+    command = [sys.executable, "-c", "print('child output'); raise SystemExit(7)"]
+    result = subprocess.run(
+        [*entry, *flags, "-o", "-", "--exec", *command],
+        input=b"",
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == expected, result.stderr
+    assert (b"status 7" in result.stderr) == warning
+    assert warning or not result.stderr
+    with Image.open(BytesIO(result.stdout)) as image:
+        image.load()
+        assert image.format == "GIF"
+
+
+@pytest.mark.parametrize(("flags", "name"), [([], "cast2gif.gif"), (["-sc"], "cast2gif.png")])
+def test_save_on_signal(tmp_path: Path, flags: list[str], name: str) -> None:
+    script = "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"
+    result = subprocess.run(
+        ["cast2gif", *flags, "-c", sys.executable, "-c", script],
+        input=b"",
+        capture_output=True,
+        cwd=tmp_path,
+        timeout=10,
+    )
+    assert result.returncode == 128 + signal.SIGTERM
+    assert f"signal {signal.SIGTERM.value}".encode() in result.stderr
+    with Image.open(tmp_path / name) as image:
+        image.verify()
+
+
+def test_ignore_exits_does_not_hide_startup_errors(tmp_path: Path) -> None:
+    missing = tmp_path / "does-not-exist"
+    result = subprocess.run(
+        ["cast2gif", "--ignore-nonzero-exits", "--exec", missing],
+        cwd=tmp_path,
+        input=b"",
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == 1
+    assert os.fsencode(missing) in result.stderr
+    assert not list(tmp_path.iterdir())
+
+
+def test_cast_exit_event_does_not_set_command_status() -> None:
+    data = b'{"version":3,"term":{"cols":8,"rows":2}}\n[0,"x","7"]'
+    result = subprocess.run(["cast2gif", "-"], input=data, capture_output=True, timeout=10)
+    assert result.returncode == 0
+    assert not result.stderr
+
+
+def test_ignore_exits_requires_command() -> None:
+    result = subprocess.run(
+        ["cast2gif", "--ignore-nonzero-exits", "-"], input=b"", capture_output=True, timeout=10
+    )
+    assert result.returncode == 2
+    assert b"--exec" in result.stderr
+
+
+def test_ignore_exits_does_not_hide_conversion_failure(tmp_path: Path) -> None:
+    result = subprocess.run(
+        [
+            "cast2gif",
+            "--width",
+            "15000",
+            "--ignore-nonzero-exits",
+            "--exec",
+            sys.executable,
+            "-c",
+            "raise SystemExit(7)",
+        ],
+        input=b"",
+        capture_output=True,
+        timeout=10,
+        cwd=tmp_path,
+    )
+    assert result.returncode == 1
+    assert b"GIF dimensions" in result.stderr
+    assert not list(tmp_path.iterdir())
+
+
+def test_interrupt_restores_tty_and_removes_staged_file(tmp_path: Path) -> None:
+    master, slave = pty.openpty()
+    try:
+        original = termios.tcgetattr(slave)
+        command = "import time; print('ready',flush=True); time.sleep(10)"
+        with subprocess.Popen(
+            ["cast2gif", "--exec", sys.executable, "-c", command],
+            stdin=slave,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=tmp_path,
+        ) as child:
+            assert child.stdout is not None
+            assert select([child.stdout], [], [], 5)[0]
+            assert child.stdout.readline().strip() == b"ready"
+            child.send_signal(signal.SIGINT)
+            _, error = child.communicate(timeout=5)
+            assert child.returncode == 130
+            assert b"Traceback" not in error
+        assert not list(tmp_path.iterdir())
+        assert termios.tcgetattr(slave) == original
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_prompt_and_auto_size() -> None:
+    command = ["--auto-size", "--screenshot", "-o", "-", "-c", "echo", "abc"]
+    widths = []
+    for options in (["--hide-prompt"], ["--ps1", "$ "], ["--ps1", "longer prompt "]):
+        result = subprocess.run(
+            ["cast2gif", *options, *command],
+            input=b"",
+            capture_output=True,
+            timeout=10,
+            check=True,
+        )
+        with Image.open(BytesIO(result.stdout)) as image:
+            widths.append(image.width)
+    assert widths[0] < widths[1] < widths[2]

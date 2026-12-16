@@ -61,6 +61,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--exec", "-c", nargs=argparse.REMAINDER, help="Run the following command and arguments"
     )
+    parser.add_argument(
+        "--ignore-nonzero-exits",
+        action="store_true",
+        help="Return success after saving the image even if the command failed",
+    )
     parser.add_argument("--hide-prompt", action="store_true", help="Omit the command prompt")
     parser.add_argument("--ps1", help="Set the command prompt (default $PS1 or a green '$ ')")
     parser.add_argument("-o", "--output", help="Output path or '-' for stdout")
@@ -114,15 +119,12 @@ def _load(args: argparse.Namespace) -> TerminalRecording:
         size = InheritedTerminalSize(width=args.width, height=args.height)
     if args.exec:
         ps1 = args.ps1 if args.ps1 is not None else os.getenv("PS1", "\x1b[32m$\x1b[0m ")
-        recording = TerminalRecording.record(
+        return TerminalRecording.record(
             args.exec,
             ps1=None if args.hide_prompt else ps1,
             terminal_size=size,
             echo=args.output != "-",
         )
-        if recording.return_value != 0 and not args.quiet:
-            sys.stderr.write(f"Warning: command exited with status {recording.return_value}\n")
-        return recording
     if args.ASCIICAST == "-":
         return AsciiCast.load(sys.stdin.buffer, terminal_size=size)
     with open(args.ASCIICAST, "rb") as stream:
@@ -196,17 +198,33 @@ def _check_arguments(args: argparse.Namespace, parser: argparse.ArgumentParser) 
     idle = args.idle_time_limit
     if idle is not None and (not math.isfinite(idle) or idle < 0):
         parser.error("--idle-time-limit must be a finite, nonnegative number")
+    if args.exec == []:
+        parser.error("--exec requires a command")
+    if args.ignore_nonzero_exits and not args.exec:
+        parser.error("--ignore-nonzero-exits requires --exec")
+    if args.ASCIICAST is not None and args.exec:
+        parser.error("choose either a recording or --exec")
 
 
-def main(argv: Sequence[str] | None = None) -> None:
+def _command_status(args: argparse.Namespace, recording: TerminalRecording) -> int:
+    result = recording.return_value
+    if not args.exec or result is None or result == 0:
+        return 0
+    if not args.quiet:
+        if result < 0:
+            sys.stderr.write(f"Warning: command terminated by signal {-result}\n")
+        else:
+            sys.stderr.write(f"Warning: command exited with status {result}\n")
+    if args.ignore_nonzero_exits:
+        return 0
+    return 128 - result if result < 0 else result
+
+
+def main(argv: Sequence[str] | None = None) -> int:
     """Convert a terminal recording using arguments including the program name."""
     parser = _parser()
     args = parser.parse_args((sys.argv if argv is None else argv)[1:])
     _check_arguments(args, parser)
-    if args.exec == []:
-        parser.error("--exec requires a command")
-    if args.ASCIICAST is not None and args.exec:
-        parser.error("choose either a recording or --exec")
     if args.ASCIICAST is None and not args.exec:
         if sys.stdin.isatty():
             parser.error("provide a recording or use --exec")
@@ -219,11 +237,14 @@ def main(argv: Sequence[str] | None = None) -> None:
             font = _font(args)
             recording = _load(args)
             _render(args, recording, output, font)
+    except KeyboardInterrupt:
+        parser.exit(130, "cast2gif: interrupted\n")
     except (OSError, OverflowError, ValueError, TTLibError) as exc:
         parser.exit(1, f"cast2gif: {exc}\n")
     if args.output != "-" and sys.stderr.isatty() and not args.quiet:
         sys.stderr.write(f"Saved recording to {args.output}\n")
+    return _command_status(args, recording)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
