@@ -101,6 +101,23 @@ class Screen:
         self.tab_width: int = 8
         self.clear(2)
 
+    def resize(self, width: int, height: int) -> None:
+        """Resize without reflow, retaining the cursor and previously scrolled lines."""
+        if width <= 0 or height <= 0:
+            raise ValueError("Terminal width and height must be positive.")
+        if (width, height) == (self.width, self.height):
+            return
+        remove = max(0, self.row - height + 1)
+        self._remember(self.screen[:remove])
+        self.screen = self.screen[remove : remove + height]
+        for row in self.screen:
+            del row[width:]
+            row.extend([None] * (width - len(row)))
+        self.width, self.height = width, height
+        self.screen.extend(self._blank_row() for _ in range(height - len(self.screen)))
+        self._top, self._bottom = 0, height - 1
+        self.move_to(self.col + int(self._pending_wrap), self.row - remove)
+
     def _blank_row(self) -> list[ScreenCell | None]:
         if self.background == CGAColor.BLACK:
             return [None] * self.width
@@ -270,7 +287,8 @@ class Screen:
         width = max(1, round(font.get_font("X").getlength("X")))
         height = font.size + (font.size // 4 if baseline_skip is None else baseline_skip * scale)
         history = self.scroll_buffer if include_scrollback else []
-        size = ((self.width + 2) * width, (self.height + len(history) + 2) * height)
+        columns = max(self.width, max(map(len, history), default=0))
+        size = ((columns + 2) * width, (self.height + len(history) + 2) * height)
         fill = self.foreground if self.bell else self.background
         image = Image.new("RGB", size, to_rgb(fill))
         rows = itertools.chain(history, self.screen)

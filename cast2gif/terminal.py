@@ -1,4 +1,5 @@
 import sys
+from copy import copy
 from enum import IntEnum
 from typing import override
 
@@ -33,8 +34,39 @@ class ANSITerminal(Screen):
         super().__init__(width, height, scrollback=scrollback)
         self._state = self.TerminalState.TEXT
         self._esc = ""
+        self._primary: ANSITerminal | None = None
         self._stored_pos: tuple[int, int] | None = None
         self._string_escape = False
+
+    @override
+    def resize(self, width: int, height: int) -> None:
+        """Resize both the active and the saved primary screen in terminal cells."""
+        super().resize(width, height)
+        if self._primary is not None:
+            self._primary.resize(width, height)
+
+    def _alternate_screen(self, enable: bool) -> None:
+        if enable and self._primary is None:
+            self._primary = copy(self)
+            self.scrollback = 0
+            self.scroll_buffer = []
+            self._stored_pos = None
+            self._top, self._bottom = 0, self.height - 1
+            self.move_to(0, 0)
+            self.clear(2)
+        elif not enable and self._primary is not None:
+            saved, self._primary = self._primary, None
+            self.screen = saved.screen
+            self.scrollback, self.scroll_buffer = saved.scrollback, saved.scroll_buffer
+            self._stored_pos = saved._stored_pos
+            self._top, self._bottom = saved._top, saved._bottom
+            self.foreground, self.background, self.attr = (
+                saved.foreground,
+                saved.background,
+                saved.attr,
+            )
+            self.move_to(saved.col, saved.row)
+            self._pending_wrap = saved._pending_wrap
 
     @override
     def write(
@@ -126,6 +158,8 @@ class ANSITerminal(Screen):
         for mode in self._esc[1:].split(";"):
             if mode == "25":
                 self.hide_cursor = not enable
+            elif mode in ("47", "1047", "1049"):
+                self._alternate_screen(enable)
             elif mode == "7":
                 self.auto_wrap = enable
                 self._pending_wrap = False
@@ -210,6 +244,11 @@ class InfiniteWidthTerminal(ANSITerminal):
     def __init__(self) -> None:
         self.maximum_width = 0
         super().__init__(width=sys.maxsize, height=sys.maxsize)
+
+    @override
+    def resize(self, width: int, height: int) -> None:
+        """Measure output columns independently of recorded dimensions."""
+        pass
 
     @property
     @override

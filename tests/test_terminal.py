@@ -77,3 +77,10 @@ def test_scroll_region_preserves_surrounding_lines() -> None:
     term.write("\x1b[2;1H\x1bM")
     assert [row[0].value if row[0] else None for row in term.screen] == ["a", None, "c", "d"]
     assert term.scroll_buffer == []
+
+
+def test_automatic_width_measures_both_buffers() -> None:
+    term = InfiniteWidthTerminal()
+    term.write("abc\x1b[?1049h123456\x1b[?1049ld")
+    assert term.maximum_width == 6
+    assert term.col == 4
