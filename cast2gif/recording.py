@@ -1,19 +1,20 @@
 import codecs
 import errno
-import math
 import os
 import pty
 import sys
 import termios
 import tty
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from select import select
 from time import monotonic
 from typing import BinaryIO, Protocol, Self
 
+from PIL import Image
 from PIL.ImageFont import FreeTypeFont
 
 from cast2gif.fonts import FontCollection
+from cast2gif.gif import Frame, frame_delays, write_gif
 from cast2gif.screen import rendered_size
 from cast2gif.terminal import ANSITerminal, InfiniteWidthTerminal
 
@@ -142,26 +143,6 @@ class TerminalRecording:
             recording.events = new_events + recording.events
         return recording
 
-    def calculate_optimal_fps(self, idle_time_limit: float | None = None) -> float:
-        min_delta: float | None = None
-        last: float | None = None
-        for event in self.events:
-            if not isinstance(event, TerminalOutput):
-                continue
-            if last is None:
-                last = event.time
-            else:
-                delta = event.time - last
-                if idle_time_limit is not None and idle_time_limit > 0:
-                    delta = min(delta, idle_time_limit)
-                if delta >= 0.06:
-                    if min_delta is None:
-                        min_delta = delta
-                    else:
-                        min_delta = min(min_delta, delta)
-                    last = event.time
-        return 1.0 / min_delta if min_delta is not None else 1.0
-
     def _dimensions(self, event: TerminalResize | None = None) -> tuple[int, int]:
         size = self.size
         width, height = size.width, size.height
@@ -196,6 +177,7 @@ class TerminalRecording:
             event_callback(i, count)
         if not count:
             event_callback(1, 1)
+        term.bell = False
         term.render(font, include_scrollback=True).save(output_stream, format="PNG")
 
     def render(
@@ -208,52 +190,71 @@ class TerminalRecording:
         *,
         frame_callback: Callable[[int, int], None] = lambda *_: None,
     ) -> None:
-        """Render timed output events to a GIF."""
-        width = self.size.width
-        height = self.size.height
-        images = []
-        if fps is None:
-            fps = math.ceil(self.calculate_optimal_fps(idle_time_limit))
-        end = self.events[-1].time if self.events else 0.0
-        num_frames = math.ceil(end * fps)
-        offset = 0
-        term = ANSITerminal(width, height)
-        if idle_time_limit is None or idle_time_limit <= 0:
-            max_idle_frames = num_frames + 1
-        else:
-            max_idle_frames = int(idle_time_limit * fps + 0.5)
-        idle_frames = 0
-        for frame in range(num_frames + 1):
-            frame_callback(frame + 1, num_frames + 1)
-
-            next_offset = self._advance(term, offset, (frame + 1) / fps)
-            if next_offset == offset:
-                idle_frames += 1
-                if images and idle_frames >= max_idle_frames:
-                    continue
-            else:
-                idle_frames = 0
-
-            offset = next_offset
-            images.append(term.render(font))
-            term.bell = False
-
-        images[0].save(
-            output_stream,
-            format="GIF",
-            save_all=True,
-            append_images=images[1:],
-            duration=1000.0 / float(fps),
-            loop=loop,
+        """Stream GIF updates to a binary output, grouping bursts at the requested fps."""
+        if isinstance(font, FreeTypeFont):
+            font = FontCollection(font, size=round(font.size))
+        idle = self.idle_time_limit if idle_time_limit is None else idle_time_limit
+        delays = frame_delays(
+            (event.time for event in self.events),
+            fps=fps,
+            idle=idle,
+            duration=self.duration,
         )
+        frames = self._frames(font, delays, frame_callback)
+        write_gif(output_stream, frames, loop)
 
-    def _advance(self, term: ANSITerminal, offset: int, end: float) -> int:
-        while offset < len(self.events) and self.events[offset].time < end:
-            event = self.events[offset]
-            if isinstance(event, TerminalOutput):
-                term.write(event.data)
-            offset += 1
-        return offset
+    def _canvas(self, font: FontCollection) -> tuple[int, int]:
+        width, height = self._dimensions()
+        for event in self.events:
+            if isinstance(event, TerminalResize):
+                columns, rows = self._dimensions(event)
+                width, height = max(width, columns), max(height, rows)
+        canvas = rendered_size(width, height, font)
+        if max(canvas) > 65535:
+            raise ValueError("GIF dimensions cannot exceed 65535 pixels. Reduce the font size.")
+        return canvas
+
+    def _frames(
+        self,
+        font: FontCollection,
+        delays: Iterator[int],
+        callback: Callable[[int, int], None],
+    ) -> Iterator[Frame]:
+        canvas = self._canvas(font)
+        term = ANSITerminal(*self._dimensions())
+        count = len(self.events)
+        for index, event in enumerate(self.events, start=1):
+            delay = next(delays)
+            if delay > 0:
+                yield from _draw_frames(term, font, canvas, delay)
+            self._apply(term, event)
+            callback(index, count)
+        if not count:
+            callback(1, 1)
+        yield from _draw_frames(term, font, canvas, next(delays), final=True)
+
+
+def _draw_frames(
+    term: ANSITerminal,
+    font: FontCollection,
+    canvas: tuple[int, int],
+    delay: int,
+    *,
+    final: bool = False,
+) -> Iterator[Frame]:
+    while delay:
+        frame = term.render(font)
+        if frame.size != canvas:
+            padded = Image.new("RGB", canvas)
+            padded.paste(frame)
+            frame = padded
+        hold = min(10, delay) if term.bell else delay
+        yield frame, hold
+        delay -= hold
+        if term.bell:
+            term.bell = False
+            if final:
+                delay = max(1, delay)
 
 
 class TerminalRecorder[R: TerminalRecording]:
