@@ -13,9 +13,13 @@ from select import select
 from typing import Never
 
 
-def _exec(argv: list[str], size: tuple[int, int], error_fd: int) -> Never:
+def _exec(argv: list[str], size: tuple[int, int], error_fd: int, interactive: bool) -> Never:
     try:
         termios.tcsetwinsize(pty.STDIN_FILENO, size)
+        if not interactive:
+            mode = termios.tcgetattr(pty.STDIN_FILENO)
+            mode[3] &= ~termios.ECHO
+            termios.tcsetattr(pty.STDIN_FILENO, termios.TCSANOW, mode)
         os.execvp(argv[0], argv)
     except BaseException as exc:
         message = str(exc) or type(exc).__name__
@@ -34,7 +38,7 @@ def _raw_stdin() -> Generator[None]:
     try:
         yield
     finally:
-        termios.tcsetattr(pty.STDIN_FILENO, termios.TCSANOW, mode)
+        termios.tcsetattr(pty.STDIN_FILENO, termios.TCSAFLUSH, mode)
 
 
 def run_pty(argv: list[str], size: tuple[int, int], relay: Callable[[int], None]) -> int:
@@ -49,11 +53,12 @@ def run_pty(argv: list[str], size: tuple[int, int], relay: Callable[[int], None]
     if min(size) < 1 or max(size) > 65535:
         raise ValueError("Command terminal dimensions must be between 1 and 65535.")
     sys.audit("pty.spawn", argv)
+    interactive = os.isatty(pty.STDIN_FILENO)
     reader, writer = os.pipe()
     with os.fdopen(reader, "rb") as startup, os.fdopen(writer, "wb") as errors:
         pid, master = pty.fork()
         if pid == pty.CHILD:
-            _exec(argv, size, writer)
+            _exec(argv, size, writer, interactive)
         errors.close()
         try:
             # The write end closes automatically on a successful exec.

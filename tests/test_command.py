@@ -1,7 +1,9 @@
 import os
+import pty
 import signal
 import subprocess
 import sys
+import termios
 from io import BytesIO
 from pathlib import Path
 
@@ -102,7 +104,7 @@ def test_piped_input_reaches_eof(tmp_path: Path, data: bytes) -> None:
         timeout=5,
     )
     assert result.returncode == 0, result.stderr
-    assert b"read: " + repr(data).encode() in result.stdout
+    assert result.stdout.strip() == b"read: " + repr(data).encode()
     assert not result.stderr
 
 
@@ -120,3 +122,23 @@ def test_duplex_stream() -> None:
     )
     assert result.returncode == 0, result.stdout[-200:]
     assert result.stdout.count(b"A") == 60000
+
+
+def test_tty_restoration(tmp_path: Path) -> None:
+    master, slave = pty.openpty()
+    try:
+        mode = termios.tcgetattr(slave)
+        script = "import termios; assert termios.tcgetattr(0)[3] & termios.ECHO; print('output')"
+        result = subprocess.run(
+            ["cast2gif", "--exec", sys.executable, "-c", script],
+            stdin=slave,
+            capture_output=True,
+            cwd=tmp_path,
+            timeout=10,
+        )
+        assert result.returncode == 0
+        assert b"output" in result.stdout
+        assert termios.tcgetattr(slave) == mode
+    finally:
+        os.close(master)
+        os.close(slave)
