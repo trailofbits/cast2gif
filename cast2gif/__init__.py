@@ -1,4 +1,4 @@
-import pkg_resources
+from importlib.metadata import version
 
-__version__: str = pkg_resources.require("cast2gif")[0].version
-__version_name__: str = f"ToB/v{__version__}/source/Cast2Gif"
+__version__ = version("cast2gif")
+__version_name__ = f"ToB/v{__version__}/source/Cast2Gif"

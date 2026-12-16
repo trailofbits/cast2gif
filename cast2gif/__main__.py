@@ -1,260 +1,153 @@
-#!/usr/bin/env python3
-
 import argparse
 import os
-from pathlib import Path
+import shutil
 import sys
-from typing import Optional
+from collections.abc import Sequence
+from pathlib import Path
+from typing import BinaryIO
 
-from . import __version_name__
-from .asciicast import AsciiCast
-from .fonts import FontCollection
-from .recording import AutoTerminalSize, FixedTerminalSize, InheritedTerminalSize, TerminalRecording
+from cast2gif import __version_name__
+from cast2gif.asciicast import AsciiCast
+from cast2gif.fonts import FontCollection
+from cast2gif.recording import (
+    AutoTerminalSize,
+    InheritedTerminalSize,
+    TerminalRecording,
+    TerminalSize,
+)
 
 
 class StatusLogger:
-    def __init__(self, width: Optional[int] = None):
-        self.last_percent: int = -1
-        if width is None:
-            width = max(os.get_terminal_size().columns, 30)
-        self.width: int = width
+    """Write rendering progress to stderr."""
 
-    def log_frame(self, frame: int, num_frames: int):
-        percent_done = float(int(float(frame) / float(num_frames) * 1000.0)) / 10.0
-        if percent_done > self.last_percent:
-            self.clear()
+    def __init__(self, width: int | None = None) -> None:
+        self.last_percent = -1.0
+        self.width = max(width or shutil.get_terminal_size().columns, 30)
 
-            sys.stderr.write("[")
-            bar_length = int((percent_done / 100.0) * (self.width - 2) + 0.5)
+    def log_frame(self, frame: int, num_frames: int) -> None:
+        percent = round(100 * frame / max(1, num_frames), 1)
+        if percent <= self.last_percent:
+            return
+        width = self.width - 2
+        filled = round(width * percent / 100)
+        label = f"{percent:.1f}%"
+        start = (width - len(label)) // 2
+        bar = "=" * filled + "-" * (width - filled)
+        sys.stderr.write(f"\r[{bar[:start]}{label}{bar[start + len(label) :]}]")
+        sys.stderr.flush()
+        self.last_percent = percent
 
-            percent_string = f"{percent_done:.1f}%"
-
-            percent_start = int((self.width - 2 - len(percent_string)) / 2)
-
-            for i in range(self.width - 2):
-                if i == percent_start:
-                    sys.stderr.write(percent_string)
-                elif percent_start < i < percent_start + len(percent_string):
-                    continue
-                elif i < bar_length - 1 or percent_done >= 100:
-                    sys.stderr.write("=")
-                elif i == bar_length - 1:
-                    sys.stderr.write(">")
-                else:
-                    sys.stderr.write("-")
-
-            sys.stderr.write("]")
-            sys.stderr.flush()
-            self.last_percent = percent_done
-
-    def clear(self):
+    def clear(self) -> None:
         sys.stderr.write(f"\r{' ' * self.width}\r")
         sys.stderr.flush()
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(
-        description="Converts AsciiCast terminal recordings to animated GIFs"
-    )
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Convert terminal recordings to animated GIFs")
+    parser.add_argument("-v", "--version", action="version", version=__version_name__)
+    parser.add_argument("ASCIICAST", nargs="?", help="asciicast v2 file or '-' for stdin")
     parser.add_argument(
-        "-v",
-        "--version",
-        action="store_true",
-        default=False,
-        help="Print version information and exit",
+        "--exec", "-c", nargs=argparse.REMAINDER, help="Run the following command and arguments"
     )
+    parser.add_argument("--hide-prompt", action="store_true", help="Omit the command prompt")
+    parser.add_argument("--ps1", help="Set the command prompt (default $PS1 or a green '$ ')")
+    parser.add_argument("-o", "--output", help="Output path or '-' for stdout")
+    parser.add_argument("--force", action="store_true", help="Overwrite an existing output file")
+    parser.add_argument("--screenshot", "-sc", action="store_true", help="Render a screenshot")
+    parser.add_argument("--font", action="append", help="Font path. Repeat to supply fallbacks")
+    parser.add_argument("-s", "--font-size", type=int, default=12, help="Font size (default 12)")
+    parser.add_argument("--fps", type=int, help="Frames per second (default automatic)")
+    parser.add_argument("--idle-time-limit", type=float, help="Maximum idle time in seconds")
+    parser.add_argument("--loop", type=int, default=0, help="Loop count (default 0 for infinite)")
+    parser.add_argument("--quiet", action="store_true", help="Suppress progress and warnings")
+    parser.add_argument("--width", type=int, help="Set the number of columns")
+    parser.add_argument("--height", type=int, help="Set the number of rows")
     parser.add_argument(
-        "ASCIICAST", type=str, nargs="?", default=None,
-        help="The AsciiCast v2 file to convert, or '-' for STDIN (the default)"
+        "--auto-size", action="store_true", help="Fit all lines, overriding --width"
     )
-    parser.add_argument(
-        "--exec", "-c", nargs=argparse.REMAINDER, help="Instead of parsing an AsciiCast v2 file, run the command "
-                                                       "immediately after `--exec` and use its output"
-    )
-    parser.add_argument(
-        "--hide-prompt", action="store_true", help="By default, when using the `--exec` argument to run a command, "
-                                                   "the command prompt is included before the command output; this "
-                                                   "argument hides the prompt and only includes the output"
-    )
-    parser.add_argument(
-        "--ps1", type=str, default=None,
-        help="The PS1 command prompt to use in conjuction with the `--exec` output (default=\"${PS1}\", if it is set, "
-             "otherwise \"$ \" in green)"
-    )
-    parser.add_argument(
-        "-o",
-        "--output",
-        type=str,
-        default=None,
-        help="The path for the output GIF file, or '-' for STDOUT (default is the input filename plus '.gif', or "
-             "STDOUT if the input file is STDIN)",
-    )
-    parser.add_argument(
-        "--force",
-        action="store_true",
-        default=False,
-        help="Overwrite the output file even if it already exists",
-    )
-    parser.add_argument(
-        "--screenshot",
-        "-sc",
-        action="store_true",
-        help="Render a screenshot rather than an animated gif"
-    )
-    parser.add_argument(
-        "--font",
-        type=str,
-        action="append",
-        help="Path to a TrueType font for rendering; defaults to SourceCodePro; this argument can be supplied multiple "
-             "times, with additional fonts used in the event that one is missing a required glyph",
-    )
-    parser.add_argument(
-        "-s", "--font-size", type=int, default=12, help="Font size (default=12)"
-    )
-    parser.add_argument(
-        "--fps",
-        type=int,
-        default=None,
-        help="Speficy the number of frames per second in the output GIF; by default, an optimal FPS is calculated",
-    )
-    parser.add_argument(
-        "--idle-time-limit",
-        type=float,
-        default=None,
-        help="The maximum amount of idle time that can occur between terminal events; by default this is read from the "
-             "AsciiCast input, or set to zero if none is specified in the input; if provided, this option will "
-             "override whatever is specified in the input",
-    )
-    parser.add_argument(
-        "--loop",
-        type=int,
-        default=0,
-        help="The number of times the GIF should loop, or zero if it should loop forever (default=0)",
-    )
-    parser.add_argument(
-        "--quiet",
-        action="store_true",
-        default=False,
-        help="Suppress all logging and status printouts",
-    )
-    parser.add_argument(
-        "--width", type=int, default=None, help="Override the output width"
-    )
-    parser.add_argument(
-        "--height", type=int, default=None, help="Override the output height"
-    )
-    parser.add_argument(
-        "--auto-size", action="store_true", help="Override the output dimensions to be wide enough to fit every line; "
-                                                 "if specified, this overrides the `--width` option"
+    return parser
+
+
+def _font(args: argparse.Namespace) -> FontCollection:
+    if args.font:
+        return FontCollection(*args.font, size=args.font_size)
+    directory = Path(__file__).parent / "fonts"
+    return FontCollection(
+        directory / "FiraCode" / "Fira Code Regular Nerd Font Complete Mono.otf",
+        directory / "Hack" / "Hack Regular Nerd Font Complete Mono.ttf",
+        directory / "SourceCodePro" / "SourceCodePro-Regular.ttf",
+        size=args.font_size,
     )
 
-    if argv is None:
-        argv = sys.argv
 
-    args = parser.parse_args(argv[1:])
-
-    if args.version:
-        print(__version_name__)
-        sys.exit(0)
-
+def _load(args: argparse.Namespace) -> TerminalRecording:
+    size: TerminalSize
     if args.auto_size:
-        term_size = AutoTerminalSize()
-    elif args.width is not None and args.height is not None:
-        term_size = FixedTerminalSize(width=args.width, height=args.height)
+        size = AutoTerminalSize()
     else:
-        term_size = InheritedTerminalSize()
-        if args.width is not None:
-            term_size.width = args.width
-        elif args.height is not None:
-            term_size.height = args.height
+        size = InheritedTerminalSize(width=args.width, height=args.height)
+    if args.exec:
+        ps1 = args.ps1 if args.ps1 is not None else os.getenv("PS1", "\x1b[32m$\x1b[0m ")
+        recording = TerminalRecording.record(
+            args.exec, ps1=None if args.hide_prompt else ps1, terminal_size=size
+        )
+        if recording.return_value != 0 and not args.quiet:
+            sys.stderr.write(f"Warning: command exited with status {recording.return_value}\n")
+        return recording
+    if args.ASCIICAST == "-":
+        return AsciiCast.load(sys.stdin, terminal_size=size)
+    return AsciiCast.load(Path(args.ASCIICAST).read_bytes(), terminal_size=size)
 
+
+def _render(args: argparse.Namespace, recording: TerminalRecording, output: BinaryIO) -> None:
+    font = _font(args)
+    status = StatusLogger() if sys.stderr.isatty() and not args.quiet else None
+
+    def progress(current: int, total: int) -> None:
+        if status is not None:
+            status.log_frame(current, total)
+
+    if args.screenshot:
+        recording.screenshot(output, font, progress)
+    else:
+        recording.render(
+            output,
+            font,
+            fps=args.fps,
+            idle_time_limit=args.idle_time_limit,
+            loop=args.loop,
+            frame_callback=progress,
+        )
+    if status is not None:
+        status.clear()
+        if not output.isatty():
+            sys.stderr.write(f"Saved recording to {output.name}\n")
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """Convert a terminal recording using arguments including the program name."""
+    parser = _parser()
+    args = parser.parse_args((sys.argv if argv is None else argv)[1:])
+    if args.exec == []:
+        parser.error("--exec requires a command")
+    if args.ASCIICAST is not None and args.exec:
+        parser.error("choose either a recording or --exec")
     if args.ASCIICAST is None and not args.exec:
-        parser.print_usage(sys.stderr)
-        sys.stderr.write("\nerror: you must provide either an AsciiCast v2 input file or use the `--exec` argument\n")
-        sys.exit(1)
-    elif args.ASCIICAST is not None and args.exec:
-        parser.print_usage(sys.stderr)
-        sys.stderr.write("\nerror: you may not provide both an AsciiCast v2 input file or use the `--exec` argument at "
-                         "the same time\n")
-        sys.exit(1)
-    elif args.exec:
-        input_isatty = False
-        if args.hide_prompt:
-            ps1: Optional[str] = None
-        elif args.ps1 is not None:
-            ps1 = args.ps1
-        else:
-            ps1 = os.getenv("PS1", "\u001b[32m$\u001b[0m ")
-        recording: TerminalRecording = TerminalRecording.record(args.exec, ps1=ps1, terminal_size=term_size)
-        if recording.return_value != 0 and sys.stderr.isatty() and not args.quiet:
-            sys.stderr.write(f"\n\nWarning: `{' '.join(args.exec)}` exited with code {recording.return_value}\n\n")
-    else:
-        if args.ASCIICAST == "-":
-            input_stream = sys.stdin
-        else:
-            input_stream = open(args.ASCIICAST, "rb")
-        try:
-            input_isatty = input_stream.isatty()
-            recording = AsciiCast.load(input_stream.read(), terminal_size=term_size)
-        finally:
-            if input_stream != sys.stdin:
-                input_stream.close()
-
+        if sys.stdin.isatty():
+            parser.error("provide a recording or use --exec")
+        args.ASCIICAST = "-"
     if args.output is None:
-        if input_isatty:
-            args.output = "-"
-        else:
-            args.output = "%s.gif" % args.ASCIICAST
+        suffix = ".png" if args.screenshot else ".gif"
+        args.output = "-" if args.ASCIICAST == "-" else (args.ASCIICAST or "cast2gif") + suffix
+    recording = _load(args)
     if args.output == "-":
-        output_stream = sys.stdout
-    else:
-        if not args.force and os.path.exists(args.output):
-            if not args.quiet:
-                sys.stderr.write(
-                    "Error: output file %s already exists! Use --force to overwrite it.\n"
-                    % args.output
-                )
-            sys.exit(1)
-        output_stream = open(args.output, "wb")
+        _render(args, recording, sys.stdout.buffer)
+        return
     try:
-        if not args.font:
-            font_dir = Path(__file__).absolute().parent / "fonts"
-            font = FontCollection(
-                font_dir / "FiraCode" / "Fira Code Regular Nerd Font Complete Mono.otf",
-                font_dir / "Hack" / "Hack Regular Nerd Font Complete Mono.ttf",
-                font_dir / "SourceCodePro" / "SourceCodePro-Regular.ttf",
-                size=args.font_size
-            )
-        else:
-            font = FontCollection(*args.font, size=args.font_size)
-
-        if args.quiet or not sys.stderr.isatty():
-            status_logger = None
-            frame_callback = lambda *_: None
-        else:
-            status_logger = StatusLogger()
-            frame_callback = status_logger.log_frame
-
-        if args.screenshot:
-            recording.screenshot(output_stream, font, frame_callback)
-        else:
-            recording.render(
-                output_stream,
-                font,
-                fps=args.fps,
-                idle_time_limit=args.idle_time_limit,
-                loop=args.loop,
-                frame_callback=frame_callback
-            )
-
-        if not output_stream.isatty() and not args.quiet and sys.stderr.isatty():
-            if status_logger is not None:
-                status_logger.clear()
-            sys.stderr.write("Saved AsciiCast to %s\n" % output_stream.name)
-
-    finally:
-        if output_stream != sys.stdout:
-            output_stream.close()
+        with open(args.output, "wb" if args.force else "xb") as output:
+            _render(args, recording, output)
+    except FileExistsError:
+        parser.error(f"output file {args.output} already exists. Use --force to overwrite it")
 
 
 if __name__ == "__main__":
