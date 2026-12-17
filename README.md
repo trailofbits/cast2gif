@@ -42,9 +42,11 @@ recorded sizes. Use `--width` or `--height` to fix each dimension independently.
 font size if output exceeds 64 million pixels or GIF dimensions exceed 65,535 pixels.
 Cast2Gif limits terminal grids to two million cells.
 
-Use `--font` repeatedly to select fallback fonts in order. By default, Cast2Gif
-tries Fira Code, Hack, and Source Code Pro. Run `cast2gif --help` for the full
-list of options.
+Replay and automatic sizing count wide characters as two columns and keep combining
+marks with the preceding glyph. Use `--font` repeatedly to select fallback fonts in
+order. By default, Cast2Gif tries Fira Code, Hack, and Source Code Pro. For text such
+as Chinese characters, supply a font that covers those glyphs. Run `cast2gif --help`
+for the full list of options.
 
 ## Record a command
 
