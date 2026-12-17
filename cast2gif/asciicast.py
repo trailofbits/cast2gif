@@ -14,6 +14,7 @@ from cast2gif.recording import (
     TerminalResize,
     TerminalSize,
 )
+from cast2gif.screen import RGB, TerminalTheme
 
 
 def _lines(source: bytes | str | Iterable[str | bytes]) -> Iterable[str | bytes]:
@@ -53,6 +54,30 @@ def _dimensions(header: dict[str, Any]) -> tuple[int, int]:
     raise ValueError("expected asciicast version 2 or 3")
 
 
+def _color(value: object, field: str) -> RGB:
+    if not isinstance(value, str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", value):
+        raise ValueError(f"{field} must be a #rrggbb color")
+    red, green, blue = bytes.fromhex(value[1:])
+    return red, green, blue
+
+
+def _theme(header: dict[str, Any]) -> TerminalTheme | None:
+    source, field = (header, "theme") if header["version"] == 2 else (header["term"], "term.theme")
+    if "theme" not in source:
+        return None
+    theme = source["theme"]
+    if not isinstance(theme, dict):
+        raise ValueError(f"{field} must be an object")
+    foreground = _color(theme.get("fg"), f"{field}.fg")
+    background = _color(theme.get("bg"), f"{field}.bg")
+    palette = theme.get("palette")
+    entries = palette.split(":", 16) if isinstance(palette, str) else []
+    if len(entries) not in (8, 16):
+        raise ValueError(f"{field}.palette must contain 8 or 16 colon-separated colors")
+    colors = tuple(_color(value, f"{field}.palette[{i}]") for i, value in enumerate(entries))
+    return TerminalTheme(foreground, background, colors * 2 if len(colors) == 8 else colors)
+
+
 def _resize(data: str, elapsed: float) -> TerminalResize:
     if not re.fullmatch(r"[0-9]+x[0-9]+", data):
         raise ValueError("expected terminal resize in COLSxROWS format")
@@ -77,6 +102,7 @@ class AsciiCast(TerminalRecording):
             if self.size.height_was_inherited:
                 self.size.height = height
         self.metadata = header
+        self.theme = _theme(header)
         self.idle_time_limit = _seconds(header.get("idle_time_limit", 0), "idle_time_limit")
         if header["version"] == 2:
             self.duration = _seconds(header.get("duration", 0), "duration")

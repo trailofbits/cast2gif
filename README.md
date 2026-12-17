@@ -36,6 +36,11 @@ GIF playback uses the recording's timing and idle limit. Use `--idle-time-limit 
 shorten pauses to two seconds or `--idle-time-limit 0` to keep all pauses. Use `--fps` to
 group updates at a rate of 1 to 100 frames per second. GIF delays have 10 ms precision.
 
+Cast2Gif uses the recording's terminal theme when present. An eight-color palette
+reuses its colors for bright text and backgrounds. ANSI 24-bit colors override the
+palette until the application selects another color or resets it. GIFs approximate
+colors that don't fit in a frame's palette.
+
 Cast2Gif replays terminal resizes on a canvas large enough for the widest and tallest
 recorded sizes. Use `--width` or `--height` to fix each dimension independently. Use
 `--auto-size` to fit the output text, overriding `--width`. Reduce the dimensions or

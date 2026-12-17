@@ -11,6 +11,30 @@ V2 = '{"version":2,"width":80,"height":24}'
 V3 = '{"version":3,"term":{"cols":50,"rows":10}}'
 
 
+@pytest.mark.parametrize(("version", "field"), [(2, "theme"), (3, "term.theme")])
+@pytest.mark.parametrize(
+    ("theme", "suffix"),
+    [
+        (None, ""),
+        ([], ""),
+        ({}, ".fg"),
+        ({"fg": "123456"}, ".fg"),
+        ({"fg": "#123456", "bg": "#abc"}, ".bg"),
+        ({"fg": "#123456", "bg": None}, ".bg"),
+        ({"fg": "#123456", "bg": "#abcdef"}, ".palette"),
+        ({"fg": "#123456", "bg": "#abcdef", "palette": []}, ".palette"),
+        ({"fg": "#123456", "bg": "#abcdef", "palette": "#123456:" * 8}, ".palette"),
+        ({"fg": "#123456", "bg": "#abcdef", "palette": "#123456:" * 7 + "#xyzxyz"}, ".palette"),
+    ],
+)
+def test_invalid_theme_reports_field(version: int, field: str, theme: object, suffix: str) -> None:
+    header = json.loads(V2 if version == 2 else V3)
+    target = header if version == 2 else header["term"]
+    target["theme"] = theme
+    with pytest.raises(ValueError, match=f"line 1: {field}{suffix}"):
+        AsciiCast.load(json.dumps(header))
+
+
 def test_casts_have_independent_dimensions() -> None:
     first = AsciiCast.load(V2)
     second = AsciiCast.load(b'{"version":2,"width":50,"height":10}')

@@ -11,7 +11,7 @@ from PIL.ImageFont import FreeTypeFont
 from cast2gif._pty import relay_pty, run_pty
 from cast2gif.fonts import FontCollection
 from cast2gif.gif import Frame, frame_delays, write_gif
-from cast2gif.screen import rendered_size
+from cast2gif.screen import TerminalTheme, rendered_size, to_rgb
 from cast2gif.terminal import ANSITerminal, InfiniteWidthTerminal
 
 
@@ -94,6 +94,7 @@ class TerminalRecording:
     def __init__(self, terminal_size: TerminalSize | None = None) -> None:
         self._size = self._bind_size(terminal_size or InheritedTerminalSize())
         self.return_value: int | None = None
+        self.theme: TerminalTheme | None = None
         self.duration = 0.0
         self.idle_time_limit = 0.0
         self.events: list[TerminalEvent] = []
@@ -174,7 +175,7 @@ class TerminalRecording:
         """Save the final screen and scrollback as a PNG, including recorded resizes."""
         width, height = self._dimensions()
         rendered_size(width, height, font)
-        term = ANSITerminal(width, height, scrollback=None)
+        term = ANSITerminal(width, height, scrollback=None, theme=self.theme)
         count = len(self.events)
         for i, event in enumerate(self.events, start=1):
             if isinstance(event, TerminalResize):
@@ -227,7 +228,7 @@ class TerminalRecording:
         callback: Callable[[int, int], None],
     ) -> Iterator[Frame]:
         canvas = self._canvas(font)
-        term = ANSITerminal(*self._dimensions())
+        term = ANSITerminal(*self._dimensions(), theme=self.theme)
         count = len(self.events)
         for index, event in enumerate(self.events, start=1):
             delay = next(delays)
@@ -251,7 +252,7 @@ def _draw_frames(
     while delay:
         frame = term.render(font)
         if frame.size != canvas:
-            padded = Image.new("RGB", canvas)
+            padded = Image.new("RGB", canvas, to_rgb(term.default_background))
             padded.paste(frame)
             frame = padded
         hold = min(10, delay) if term.bell else delay
