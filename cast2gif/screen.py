@@ -38,6 +38,15 @@ type RGB = tuple[int, int, int]
 type Color = CGAColor | RGB
 
 
+@dataclass(frozen=True, slots=True)
+class TerminalTheme:
+    """Default colors and the 16 ANSI palette entries of a recorded terminal."""
+
+    foreground: RGB
+    background: RGB
+    palette: tuple[RGB, ...]
+
+
 _COLORS: tuple[RGB, ...] = (
     (0, 0, 0),
     (0, 0, 255),
@@ -140,7 +149,14 @@ def rendered_size(width: int, height: int, font: FreeTypeFont | FontCollection) 
 
 
 class Screen:
-    def __init__(self, width: int, height: int, scrollback: int | None = 0) -> None:
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        scrollback: int | None = 0,
+        *,
+        theme: TerminalTheme | None = None,
+    ) -> None:
         if width <= 0 or height <= 0:
             raise ValueError("Terminal width and height must be positive.")
         self._pending_wrap = False
@@ -154,8 +170,11 @@ class Screen:
         self.scrollback: int | None = scrollback
         self.scroll_buffer: list[list[ScreenCell | None]] = []
         self.screen: list[list[ScreenCell | None]] = []
-        self.foreground: Color = CGAColor.GRAY
-        self.background: Color = CGAColor.BLACK
+        self.theme = theme
+        self.default_foreground: Color = theme.foreground if theme else CGAColor.GRAY
+        self.default_background: Color = theme.background if theme else CGAColor.BLACK
+        self.foreground = self.default_foreground
+        self.background = self.default_background
         self.attr: CGAAttribute = CGAAttribute.PLAIN
         self.bell = False
         self.hide_cursor = False
@@ -179,7 +198,7 @@ class Screen:
         self.move_to(self.col + int(self._pending_wrap), self.row - remove)
 
     def _blank_row(self) -> list[ScreenCell | None]:
-        if self.background == CGAColor.BLACK:
+        if self.background == self.default_background:
             return [None] * self.width
         return [
             ScreenCell(" ", self.foreground, self.background, CGAAttribute.PLAIN)
@@ -345,7 +364,7 @@ class Screen:
         history = self.scroll_buffer if include_scrollback else []
         columns = max(self.width, max(map(len, history), default=0))
         layout = _layout(columns, self.height + len(history), font, antialias, baseline_skip)
-        fill = self.foreground if self.bell else CGAColor.BLACK
+        fill = self.foreground if self.bell else self.default_background
         image = Image.new("RGB", layout.raster, to_rgb(fill))
         rows = itertools.chain(history, self.screen)
         self._draw_rows(ImageDraw.Draw(image), rows, layout.font, layout.cell, len(history))

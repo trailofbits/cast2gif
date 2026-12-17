@@ -4,7 +4,7 @@ from copy import copy
 from enum import IntEnum
 from typing import override
 
-from cast2gif.screen import CGAAttribute, CGAColor, Color, Screen, ScreenPortion
+from cast2gif.screen import RGB, CGAAttribute, CGAColor, Color, Screen, ScreenPortion, TerminalTheme
 
 
 def to_int(n: str, default: int) -> int:
@@ -31,9 +31,16 @@ class ANSITerminal(Screen):
         OSC = 5
         STRING = 6
 
-    def __init__(self, width: int, height: int, scrollback: int | None = 0) -> None:
-        super().__init__(width, height, scrollback=scrollback)
-        self._base_fg: Color = CGAColor.GRAY
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        scrollback: int | None = 0,
+        *,
+        theme: TerminalTheme | None = None,
+    ) -> None:
+        super().__init__(width, height, scrollback=scrollback, theme=theme)
+        self._base_fg: int | RGB = self.default_foreground
         self._state = self.TerminalState.TEXT
         self._esc = ""
         self._primary: ANSITerminal | None = None
@@ -216,8 +223,8 @@ class ANSITerminal(Screen):
             self.move_to(*self._stored_pos)
 
     def _reset_rendition(self) -> None:
-        self._base_fg = self.foreground = CGAColor.GRAY
-        self.background = CGAColor.BLACK
+        self._base_fg = self.foreground = self.default_foreground
+        self.background = self.default_background
         self.attr = CGAAttribute.PLAIN
 
     def _write_esc_m(self) -> None:
@@ -235,9 +242,11 @@ class ANSITerminal(Screen):
                 self._extended_color(code, fields)
             else:
                 self._set_attribute(code)
-        self.foreground = self._base_fg
-        if isinstance(self._base_fg, CGAColor) and self.attr & CGAAttribute.INTENSE:
-            self.foreground = CGAColor(self._base_fg | CGAAttribute.INTENSE)
+        if isinstance(self._base_fg, tuple):
+            self.foreground = self._base_fg
+        else:
+            bright = self.attr & CGAAttribute.INTENSE
+            self.foreground = self._palette_color(self._base_fg | bright)
 
     def _set_attribute(self, code: int) -> None:
         if code == 0:
@@ -268,23 +277,31 @@ class ANSITerminal(Screen):
             self._set_rgb(code, next(fields, ""), next(fields, ""), next(fields, ""))
         elif mode == "5":
             index = to_int(next(fields, ""), -1)
-            if code != 58 and 0 <= index < 16:
-                base = 30 if code == 38 else 40
-                self._set_color(base + index % 8 + (60 if index >= 8 else 0))
+            if not 0 <= index < 16:
+                return
+            if code == 38:
+                self._base_fg = index
+            elif code == 48:
+                self.background = self._palette_color(index)
+
+    def _palette_color(self, index: int) -> Color:
+        if self.theme is not None:
+            return self.theme.palette[index]
+        return CGAColor(ansi_to_cga(index) | (index & 8))
 
     def _set_color(self, code: int) -> None:
         if code == 39:
-            self._base_fg = CGAColor.GRAY
+            self._base_fg = self.default_foreground
         elif code == 49:
-            self.background = CGAColor.BLACK
+            self.background = self.default_background
         elif code in range(30, 38):
-            self._base_fg = ansi_to_cga(code - 30)
+            self._base_fg = code - 30
         elif code in range(40, 48):
-            self.background = ansi_to_cga(code - 40)
+            self.background = self._palette_color(code - 40)
         elif code in range(90, 98):
-            self._base_fg = CGAColor(ansi_to_cga(code - 90) | CGAAttribute.INTENSE)
+            self._base_fg = code - 90 + 8
         elif code in range(100, 108):
-            self.background = CGAColor(ansi_to_cga(code - 100) | CGAAttribute.INTENSE)
+            self.background = self._palette_color(code - 100 + 8)
 
 
 class InfiniteWidthTerminal(ANSITerminal):

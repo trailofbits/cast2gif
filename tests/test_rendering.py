@@ -1,3 +1,4 @@
+import json
 from io import BytesIO
 from pathlib import Path
 
@@ -158,3 +159,69 @@ def test_unrenderable_resize_is_rejected(fonts: FontCollection) -> None:
     recording = AsciiCast.load('{"version":2,"width":5,"height":1}\n[0,"r","900000000x10"]')
     with pytest.raises(ValueError, match="grid|pixel"):
         recording.screenshot(BytesIO(), fonts)
+
+
+def _themed_header(version: int, entries: int) -> str:
+    palette = ":".join(f"#{i:02x}4080" for i in range(0, entries * 16, 16))
+    theme = {"fg": "#010203", "bg": "#FfeeDD", "palette": palette}
+    if version == 2:
+        return json.dumps({"version": 2, "width": 12, "height": 1, "theme": theme})
+    return json.dumps({"version": 3, "term": {"cols": 12, "rows": 1, "theme": theme}})
+
+
+@pytest.mark.parametrize("animated", [False, True])
+@pytest.mark.parametrize(("version", "entries"), [(2, 8), (3, 16)])
+def test_theme_colors_and_resets(
+    fonts: FontCollection, animated: bool, version: int, entries: int
+) -> None:
+    bg, fg = (255, 238, 221), (1, 2, 3)
+    palette = [(i % entries * 16, 64, 128) for i in range(16)]
+    cells = [
+        ("\x1b[7m ", fg),
+        ("\x1b[37m ", palette[7]),
+        ("\x1b[31;1m ", palette[9]),
+        ("\x1b[22;39m ", fg),
+        ("\x1b[38;5;12m ", palette[12]),
+        ("\x1b[27;40m ", palette[0]),
+        ("\x1b[104m ", palette[12]),
+        ("\x1b[48;5;3m ", palette[3]),
+        ("\x1b[49m ", bg),
+        ("\x1b[48;2;200;100;50m ", (200, 100, 50)),
+        ("\x1b[0m ", bg),
+        ("\x1b[41m\x1b[K", palette[1]),
+    ]
+    text = "\x1b[?25l" + "".join(sequence for sequence, _ in cells)
+    recording = AsciiCast.load([_themed_header(version, entries), json.dumps([1, "o", text])])
+    output = BytesIO()
+    render = recording.render if animated else recording.screenshot
+    render(output, fonts)
+    with Image.open(output) as image:
+        w, h = image.width // 14, image.height // 3
+        if animated:
+            first = image.convert("RGB")
+            assert first.getpixel((w + w // 2, h + h // 2)) == fg
+            assert first.getpixel((3 * w, h)) == bg
+            image.seek(1)
+        frame = image.convert("RGB")
+        assert frame.getpixel((0, 0)) == bg
+        for column, (_, color) in enumerate(cells, 1):
+            pixel = frame.getpixel((column * w + w // 2, h + h // 2))
+            assert pixel == pytest.approx(color, abs=2 if animated else 0)
+
+
+def test_theme_on_resize_and_terminal_reset(fonts: FontCollection) -> None:
+    recording = AsciiCast.load(
+        [
+            _themed_header(3, 16),
+            '[0,"r","4x1"]',
+            json.dumps([0, "o", "\x1b[31;41m\x1b[?1049h\x1bc\x07"]),
+            '[1,"x","0"]',
+        ]
+    )
+    output = BytesIO()
+    recording.render(output, fonts)
+    with Image.open(output) as gif:
+        assert gif.convert("RGB").getpixel((0, 0)) == (1, 2, 3)
+        gif.seek(1)
+        frame = gif.convert("RGB")
+        assert frame.getpixel((0, 0)) == frame.getpixel((frame.width - 1, 0)) == (255, 238, 221)
