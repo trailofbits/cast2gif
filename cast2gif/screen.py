@@ -34,7 +34,11 @@ class CGAColor(IntEnum):
     WHITE = 15
 
 
-_COLORS: tuple[tuple[int, int, int], ...] = (
+type RGB = tuple[int, int, int]
+type Color = CGAColor | RGB
+
+
+_COLORS: tuple[RGB, ...] = (
     (0, 0, 0),
     (0, 0, 255),
     (0, 255, 0),
@@ -54,7 +58,10 @@ _COLORS: tuple[tuple[int, int, int], ...] = (
 )
 
 
-def to_rgb(color: int) -> tuple[int, int, int]:
+def to_rgb(color: int | RGB) -> RGB:
+    """Return the RGB components of a palette index or direct color."""
+    if isinstance(color, tuple):
+        return color
     return _COLORS[color & 0b1111]
 
 
@@ -67,8 +74,8 @@ class CGAAttribute(IntFlag):
 @dataclass(slots=True)
 class ScreenCell:
     value: str
-    foreground: CGAColor
-    background: CGAColor
+    foreground: Color
+    background: Color
     attr: CGAAttribute
 
 
@@ -147,8 +154,8 @@ class Screen:
         self.scrollback: int | None = scrollback
         self.scroll_buffer: list[list[ScreenCell | None]] = []
         self.screen: list[list[ScreenCell | None]] = []
-        self.foreground: CGAColor = CGAColor.GRAY
-        self.background: CGAColor = CGAColor.BLACK
+        self.foreground: Color = CGAColor.GRAY
+        self.background: Color = CGAColor.BLACK
         self.attr: CGAAttribute = CGAAttribute.PLAIN
         self.bell = False
         self.hide_cursor = False
@@ -208,8 +215,8 @@ class Screen:
     def write(
         self,
         char: str | None,
-        foreground: CGAColor | None = None,
-        background: CGAColor | None = None,
+        foreground: Color | None = None,
+        background: Color | None = None,
         attr: CGAAttribute | None = None,
     ) -> None:
         """Write a character, delaying line wrap until the next printable character."""
@@ -267,8 +274,8 @@ class Screen:
     def _put(
         self,
         char: str,
-        foreground: CGAColor | None,
-        background: CGAColor | None,
+        foreground: Color | None,
+        background: Color | None,
         attr: CGAAttribute | None,
     ) -> None:
         self.screen[self.row][self.col] = ScreenCell(

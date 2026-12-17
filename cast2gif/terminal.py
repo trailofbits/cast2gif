@@ -4,7 +4,7 @@ from copy import copy
 from enum import IntEnum
 from typing import override
 
-from cast2gif.screen import CGAAttribute, CGAColor, Screen, ScreenPortion
+from cast2gif.screen import CGAAttribute, CGAColor, Color, Screen, ScreenPortion
 
 
 def to_int(n: str, default: int) -> int:
@@ -33,7 +33,7 @@ class ANSITerminal(Screen):
 
     def __init__(self, width: int, height: int, scrollback: int | None = 0) -> None:
         super().__init__(width, height, scrollback=scrollback)
-        self._base_fg = CGAColor.GRAY
+        self._base_fg: Color = CGAColor.GRAY
         self._state = self.TerminalState.TEXT
         self._esc = ""
         self._primary: ANSITerminal | None = None
@@ -75,8 +75,8 @@ class ANSITerminal(Screen):
     def write(
         self,
         char: str | None,
-        foreground: CGAColor | None = None,
-        background: CGAColor | None = None,
+        foreground: Color | None = None,
+        background: Color | None = None,
         attr: CGAAttribute | None = None,
     ) -> None:
         """Consume a fragment of output, retaining incomplete control sequences."""
@@ -223,29 +223,49 @@ class ANSITerminal(Screen):
     def _write_esc_m(self) -> None:
         fields = iter(self._esc.split(";"))
         for field in fields:
-            code = to_int(field, -1) if field else 0
-            if code in (38, 48, 58):
+            head, separator, subfields = field.partition(":")
+            code = to_int(head, -1) if head else 0
+            if separator:
+                match subfields.split(":"):
+                    case ["2", r, g, b]:
+                        self._set_rgb(code, r, g, b)
+                    case ["2", space, r, g, b] if not space or space.isdecimal():
+                        self._set_rgb(code, r, g, b)
+            elif code in (38, 48, 58):
                 self._extended_color(code, fields)
-            elif code == 0:
-                self._reset_rendition()
-            elif code == 7:
-                self.attr |= CGAAttribute.INVERSE
-            elif code == 27:
-                self.attr &= ~CGAAttribute.INVERSE
-            elif code == 1:
-                self.attr |= CGAAttribute.INTENSE
-            elif code in (2, 21, 22):
-                self.attr &= ~CGAAttribute.INTENSE
             else:
-                self._set_color(code)
-        bright = self.attr & CGAAttribute.INTENSE
-        self.foreground = CGAColor(self._base_fg | bright)
+                self._set_attribute(code)
+        self.foreground = self._base_fg
+        if isinstance(self._base_fg, CGAColor) and self.attr & CGAAttribute.INTENSE:
+            self.foreground = CGAColor(self._base_fg | CGAAttribute.INTENSE)
+
+    def _set_attribute(self, code: int) -> None:
+        if code == 0:
+            self._reset_rendition()
+        elif code == 7:
+            self.attr |= CGAAttribute.INVERSE
+        elif code == 27:
+            self.attr &= ~CGAAttribute.INVERSE
+        elif code == 1:
+            self.attr |= CGAAttribute.INTENSE
+        elif code in (2, 21, 22):
+            self.attr &= ~CGAAttribute.INTENSE
+        else:
+            self._set_color(code)
+
+    def _set_rgb(self, code: int, red: str, green: str, blue: str) -> None:
+        color = (to_int(red, -1), to_int(green, -1), to_int(blue, -1))
+        if not all(0 <= channel <= 255 for channel in color):
+            return
+        if code == 38:
+            self._base_fg = color
+        elif code == 48:
+            self.background = color
 
     def _extended_color(self, code: int, fields: Iterator[str]) -> None:
         mode = next(fields, "")
         if mode == "2":
-            for _ in range(3):
-                next(fields, None)
+            self._set_rgb(code, next(fields, ""), next(fields, ""), next(fields, ""))
         elif mode == "5":
             index = to_int(next(fields, ""), -1)
             if code != 58 and 0 <= index < 16:
@@ -304,8 +324,8 @@ class InfiniteWidthTerminal(ANSITerminal):
     def _put(
         self,
         char: str,
-        foreground: CGAColor | None,
-        background: CGAColor | None,
+        foreground: Color | None,
+        background: Color | None,
         attr: CGAAttribute | None,
     ) -> None:
         pass
