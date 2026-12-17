@@ -66,6 +66,32 @@ def test_cursor_uses_history_offset(fonts: FontCollection) -> None:
     assert hidden.getpixel((w, 2 * h)) == to_rgb(CGAColor.BLACK)
 
 
+@pytest.mark.parametrize("animated", [False, True])
+def test_rgb_pixels_across_events_and_inverse(fonts: FontCollection, animated: bool) -> None:
+    recording = AsciiCast.load(
+        [
+            '{"version":2,"width":8,"height":1}',
+            '[0,"o","\\u001b[?25l\\u001b[38;2;200;100;50;48;2;0;20;220mM "]',
+            '[1,"o","\\u001b[7m \\u001b[27m \\u001b[0m "]',
+        ]
+    )
+    output = BytesIO()
+    if animated:
+        recording.render(output, fonts)
+    else:
+        recording.screenshot(output, fonts)
+    with Image.open(output) as image:
+        if animated:
+            image.seek(1)
+        frame = image.convert("RGB")
+    w, h = frame.width // 10, frame.height // 3
+    glyph = frame.crop((w, h, 2 * w, 2 * h))
+    assert any(isinstance(p, tuple) and p[0] - p[1] > 40 for p in glyph.get_flattened_data())
+    for column, color in enumerate([(0, 20, 220), (200, 100, 50), (0, 20, 220), (0, 0, 0)], 2):
+        pixel = frame.getpixel((column * w + w // 2, h + h // 2))
+        assert pixel == pytest.approx(color, abs=2 if animated else 0)
+
+
 def test_scaled_font_selection_updates_after_adding_fallback(fonts: FontCollection) -> None:
     assert len(fonts.with_size(48)) == 1
     fonts.add(FONT_DIR / "Hack" / "Hack Regular Nerd Font Complete Mono.ttf")
