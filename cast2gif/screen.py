@@ -1,10 +1,11 @@
 import itertools
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum, IntFlag
 
 from PIL import Image, ImageDraw
 from PIL.ImageFont import FreeTypeFont
+from wcwidth import wcwidth
 
 from cast2gif.fonts import FontCollection
 
@@ -82,10 +83,20 @@ class CGAAttribute(IntFlag):
 
 @dataclass(slots=True)
 class ScreenCell:
+    """A glyph occupying one or two columns, or its zero-column continuation."""
+
     value: str
     foreground: Color
     background: Color
     attr: CGAAttribute
+    columns: int = 1
+
+
+def _is_continuation(row: list[ScreenCell | None], column: int) -> bool:
+    if column >= len(row):
+        return False
+    cell = row[column]
+    return cell is not None and cell.columns == 0
 
 
 class ScreenPortion(IntEnum):
@@ -190,12 +201,15 @@ class Screen:
         self._remember(self.screen[:remove])
         self.screen = self.screen[remove : remove + height]
         for row in self.screen:
+            if _is_continuation(row, width):
+                row[width - 1] = None
             del row[width:]
             row.extend([None] * (width - len(row)))
         self.width, self.height = width, height
         self.screen.extend(self._blank_row() for _ in range(height - len(self.screen)))
         self._top, self._bottom = 0, height - 1
-        self.move_to(self.col + int(self._pending_wrap), self.row - remove)
+        advance = self.auto_wrap and self._pending_wrap
+        self.move_to(self.col + int(advance), self.row - remove)
 
     def _blank_row(self) -> list[ScreenCell | None]:
         if self.background == self.default_background:
@@ -229,7 +243,12 @@ class Screen:
         self._pending_wrap = False
         start = self.col if line_portion == 0 else 0
         end = self.col + 1 if line_portion == 1 else self.width
-        self.screen[self.row][start:end] = self._blank_row()[start:end]
+        row = self.screen[self.row]
+        if _is_continuation(row, start):
+            start -= 1
+        if _is_continuation(row, end):
+            end += 1
+        row[start:end] = self._blank_row()[start:end]
 
     def write(
         self,
@@ -244,13 +263,32 @@ class Screen:
         if char < " " or "\x7f" <= char <= "\x9f":
             self._control(char)
             return
-        if self._pending_wrap:
+        columns = wcwidth(char)
+        if columns == 0:
+            self._combine(char)
+            return
+        if columns > self.width or columns < 0:
+            return
+        if self.auto_wrap and (self._pending_wrap or self.col + columns > self.width):
             self._newline()
-        self._put(char, foreground, background, attr)
-        if self.col == self.width - 1:
-            self._pending_wrap = self.auto_wrap
-        else:
-            self.col += 1
+        if self.col + columns > self.width:
+            return
+        self._put(char, foreground, background, attr, columns=columns)
+        end = self.col + columns
+        self._pending_wrap = end == self.width
+        self.col = min(end, self.width - 1)
+
+    def _combine(self, char: str) -> None:
+        """Append to the preceding glyph, even when it filled the last column."""
+        column = self.col if self._pending_wrap else self.col - 1
+        if column < 0 or not self.screen:
+            return
+        row = self.screen[self.row]
+        if _is_continuation(row, column):
+            column -= 1
+        cell = row[column]
+        if cell is not None:
+            cell.value += char
 
     def _control(self, char: str) -> None:
         if char in "\n\v\f":
@@ -296,13 +334,24 @@ class Screen:
         foreground: Color | None,
         background: Color | None,
         attr: CGAAttribute | None,
+        *,
+        columns: int,
     ) -> None:
-        self.screen[self.row][self.col] = ScreenCell(
+        row = self.screen[self.row]
+        if _is_continuation(row, self.col):
+            row[self.col - 1] = None
+        if _is_continuation(row, self.col + columns):
+            row[self.col + columns] = None
+        cell = ScreenCell(
             char,
             self.foreground if foreground is None else foreground,
             self.background if background is None else background,
             self.attr if attr is None else attr,
+            columns,
         )
+        row[self.col] = cell
+        if columns == 2:
+            row[self.col + 1] = replace(cell, value="", columns=0)
 
     def _remember(self, rows: list[list[ScreenCell | None]]) -> None:
         if self.scrollback == 0 or not rows:
@@ -382,12 +431,14 @@ class Screen:
     ) -> None:
         width, height = dimensions
         for y, row in enumerate(rows):
+            cursor_col = self.col if not self.hide_cursor and y == self.row + history else -1
             for x, cell in enumerate(row):
-                cursor = not self.hide_cursor and y == self.row + history and x == self.col
-                if cell is None and not cursor:
+                columns = 1 if cell is None else cell.columns
+                cursor = x <= cursor_col < x + columns
+                if columns == 0 or (cell is None and not cursor):
                     continue
                 left, top = width * (x + 1), height * (y + 1)
-                box = (left, top, left + width - 1, top + height - 1)
+                box = (left, top, left + width * columns - 1, top + height - 1)
                 if cell is None:
                     draw.rectangle(box, fill=to_rgb(self.foreground))
                     continue

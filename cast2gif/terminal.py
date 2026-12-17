@@ -344,5 +344,7 @@ class InfiniteWidthTerminal(ANSITerminal):
         foreground: Color | None,
         background: Color | None,
         attr: CGAAttribute | None,
+        *,
+        columns: int,
     ) -> None:
         pass

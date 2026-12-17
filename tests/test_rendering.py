@@ -7,7 +7,7 @@ from PIL import Image
 
 from cast2gif.asciicast import AsciiCast
 from cast2gif.fonts import FontCollection
-from cast2gif.recording import InheritedTerminalSize
+from cast2gif.recording import AutoTerminalSize, InheritedTerminalSize
 from cast2gif.screen import CGAColor, rendered_size, to_rgb
 from cast2gif.terminal import ANSITerminal
 
@@ -99,6 +99,37 @@ def test_scaled_font_selection_updates_after_adding_fallback(fonts: FontCollecti
     scaled = fonts.with_size(48)
     assert scaled.get_font("\uf120") == scaled[1]
     assert scaled[1].size == 48
+
+
+@pytest.mark.parametrize("screenshot", [True, False])
+def test_unicode_auto_size_and_backgrounds(fonts: FontCollection, screenshot: bool) -> None:
+    recording = AsciiCast.load(
+        [
+            '{"version":2,"width":12,"height":1}',
+            '[0,"o","\\u001b[?25l\\u001b[41m界\\u001b[42me"]',
+            '[0,"o","\\u0301\\u0308\\u001b[44m "]',
+        ],
+        AutoTerminalSize(),
+    )
+    output = BytesIO()
+    render = recording.screenshot if screenshot else recording.render
+    render(output, fonts)
+    with Image.open(output) as image:
+        assert image.size == rendered_size(4, 1, fonts)
+        frame = image.convert("RGB")
+        w, h = frame.width // 6, frame.height // 3
+        for x, channel in enumerate([0, 0, 1, 2], start=1):
+            pixel = frame.getpixel((x * w + w // 2, h + 1))
+            assert isinstance(pixel, tuple) and pixel[channel] > 200
+
+
+def test_cursor_on_second_column_of_wide_glyph(fonts: FontCollection) -> None:
+    term = ANSITerminal(3, 1)
+    term.write("\x1b[31;42m界\b")
+    frame = term.render(fonts, antialias=False)
+    w, h = frame.width // 5, frame.height // 3
+    assert frame.getpixel((w, h)) == frame.getpixel((2 * w, h)) == to_rgb(CGAColor.RED)
+    assert frame.getpixel((3 * w, h)) == to_rgb(CGAColor.BLACK)
 
 
 @pytest.mark.parametrize(("cols", "rows"), [(10, 2), (80, 550)])
