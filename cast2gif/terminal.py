@@ -238,6 +238,8 @@ class ANSITerminal(Screen):
                         self._set_rgb(code, r, g, b)
                     case ["2", space, r, g, b] if not space or space.isdecimal():
                         self._set_rgb(code, r, g, b)
+                    case _:
+                        pass
             elif code in (38, 48, 58):
                 self._extended_color(code, fields)
             else:
